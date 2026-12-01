@@ -119,6 +119,55 @@ class AnalyzerTests(unittest.TestCase):
                 with self.assertRaisesRegex(analyzer.AnalysisFailure, "INVALID_JSON"):
                     analyzer.analyze_transcript(transcript(T01))
 
+    def test_split_date_and_time_require_verbatim_values_in_cited_segments(self):
+        turns = transcript(
+            (None, "날짜는 9월 22일로 회의를 잡으면 좋겠어요."),
+            (None, "오후  3시부터 4시까지 어떠세요?"),
+            (None, "네 그때 회의하죠."),
+        )
+        for ids, time in (([1, 2, 3], "오후 3시부터 4시까지"), ([1, 3], "오후  3시부터 4시까지")):
+            with self.subTest(ids=ids):
+                self.chat.return_value = response([1, 2, 3], events=[event(ids, date="9월 22일", time=time)])
+                with self.assertRaisesRegex(analyzer.AnalysisFailure, "^UNGROUNDED_VALUE$") as failure:
+                    analyzer.analyze_transcript(turns)
+                self.assertEqual(failure.exception.stage, "chunk:1")
+                self.assertEqual(failure.exception.ungrounded_fields, (("time_text", tuple(ids)),))
+
+        self.chat.return_value = response([1, 2, 3], events=[
+            event([1, 2, 3], date="9월 22일", time="오후  3시부터 4시까지"),
+        ])
+        actual = analyzer.analyze_transcript(turns).result.events[0]
+        self.assertEqual(actual.time_text, "오후  3시부터 4시까지")
+        self.assertEqual(actual.start_at.isoformat(), "2026-09-22T15:00:00+09:00")
+        self.assertEqual(actual.end_at.isoformat(), "2026-09-22T16:00:00+09:00")
+        self.assertEqual(actual.segment_ids, [1, 2, 3])
+
+    def test_split_range_and_deadline_can_remain_unresolved(self):
+        turns = transcript(
+            ("A", "회의는 9월 22일 오후 3시부터"),
+            ("A", "4시까지로 잡죠."),
+            ("B", "제가 금요일에 표를 드리겠습니다."),
+            ("B", "오후 2시까지요."),
+        )
+        meeting = event([1, 2], date="9월 22일", time="오후 3시부터 4시까지")
+        task = {"title": "표 전달", "status": "confirmed", "deadline_text": "금요일 오후 2시까지",
+                "assignee_segment_id": 3, "segment_ids": [3, 4]}
+        self.chat.return_value = response([1, 2, 3, 4], events=[meeting], tasks=[task])
+        with self.assertRaisesRegex(analyzer.AnalysisFailure, "^UNGROUNDED_VALUE$") as failure:
+            analyzer.analyze_transcript(turns)
+        self.assertEqual(failure.exception.ungrounded_fields,
+                         (("time_text", (1, 2)), ("deadline_text", (3, 4))))
+
+        self.chat.return_value = response(
+            [1, 2, 3, 4], events=[meeting | {"time_text": None}], tasks=[task | {"deadline_text": None}],
+            reviews=[{"reason": "할 일 기한 확인", "segment_ids": [3, 4]}],
+        )
+        result = analyzer.analyze_transcript(turns).result
+        self.assertIsNone(result.events[0].start_at)
+        self.assertIsNone(result.events[0].end_at)
+        self.assertIsNone(result.tasks[0].due_at)
+        self.assertEqual([item.segment_ids for item in result.needs_review], [[3, 4], [1, 2]])
+
     def test_changes_and_cancellations_are_reconciled_after_all_chunks(self):
         for status, turn, final in (
             ("confirmed", "방금 회의는 24일로 변경합니다.", event([1, 2], date="24일")),

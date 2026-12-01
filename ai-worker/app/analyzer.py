@@ -18,7 +18,7 @@ from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Ta
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v6"
+PROMPT_VERSION = "analysis-v7"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 MAX_CHUNKS = 8
@@ -29,6 +29,7 @@ TEMPLATE_TOKENS = 256
 PROMPT_BUDGET = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - TEMPLATE_TOKENS
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 ORDINAL = re.compile(r"(?:첫|두|세|네|[0-9]+)\s*번째")
+EVENT_VALUE_FIELDS = ("date_text", "time_text")
 
 
 def compact_json(value):
@@ -80,12 +81,13 @@ class AnalysisRun:
 
 
 class AnalysisFailure(ValueError):
-    def __init__(self, code, stage, segment_ids=(), requests=()):
+    def __init__(self, code, stage, segment_ids=(), requests=(), *, ungrounded_fields=()):
         super().__init__(code)
         self.code = code
         self.stage = stage
         self.segment_ids = tuple(segment_ids)
         self.requests = tuple(requests)
+        self.ungrounded_fields = tuple(ungrounded_fields)
 
 
 def local_client(port, timeout):
@@ -185,10 +187,16 @@ def resolve_cancellation(extraction, segments):
     return extraction.model_copy(update={"events": [event]})
 
 
+def unmatched_fields(item, fields, segments):
+    texts = evidence_texts(item, segments)
+    for field in fields:
+        value = getattr(item, field)
+        if value is not None and not any(value in text for text in texts):
+            yield field, tuple(item.segment_ids)
+
+
 def grounded_event(event, segments):
-    texts = evidence_texts(event, segments)
-    return all(not value or any(value in text for text in texts)
-               for value in (event.date_text, event.time_text))
+    return not any(unmatched_fields(event, EVENT_VALUE_FIELDS, segments))
 
 
 def separate_ordinal_evidence(extraction, segments):
@@ -221,16 +229,14 @@ def separate_ordinal_evidence(extraction, segments):
     return extraction.model_copy(update={"events": events})
 
 
-def grounded_values(extraction, segments):
-    if any(not grounded_event(event, segments) for event in extraction.events):
-        return False
-    for task in extraction.tasks:
-        if task.deadline_text and not any(task.deadline_text in text for text in evidence_texts(task, segments)):
-            return False
-    for mention in extraction.contract_mentions:
-        if not any(mention.text in text for text in evidence_texts(mention, segments)):
-            return False
-    return True
+def ungrounded_fields(extraction, segments):
+    for items, fields in (
+        (extraction.events, EVENT_VALUE_FIELDS),
+        (extraction.tasks, ("deadline_text",)),
+        (extraction.contract_mentions, ("text",)),
+    ):
+        for item in items:
+            yield from unmatched_fields(item, fields, segments)
 
 
 def merge_duplicates(items):
@@ -385,8 +391,9 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
             raise AnalysisFailure("INVALID_EVIDENCE", stage, scope, requests)
         result = resolve_cancellation(result, scope)
         result = separate_ordinal_evidence(result, scope)
-        if not grounded_values(result, scope):
-            raise AnalysisFailure("UNGROUNDED_VALUE", stage, scope, requests)
+        mismatches = tuple(ungrounded_fields(result, scope))
+        if mismatches:
+            raise AnalysisFailure("UNGROUNDED_VALUE", stage, scope, requests, ungrounded_fields=mismatches)
         return result
 
     extractions = []
