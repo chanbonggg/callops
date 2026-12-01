@@ -21,7 +21,6 @@ MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41
 PROMPT_VERSION = "analysis-v8"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
-MAX_CHUNKS = 8
 ANALYSIS_TIMEOUT = 30 * 60
 # Qwen's byte-level tokenizer uses at most one token per UTF-8 byte.
 # Reserve extra space for the Ollama chat template and special tokens.
@@ -60,7 +59,7 @@ def analysis_settings():
         "options": OPTIONS.copy(),
         "think": THINK,
         "prompt_byte_budget": PROMPT_BUDGET,
-        "max_chunks": MAX_CHUNKS,
+        "merge_strategy": "bounded",
         "timeout_seconds": ANALYSIS_TIMEOUT,
     }
 
@@ -120,22 +119,56 @@ def extraction_schema(segments):
     return schema
 
 
+def split_large_segment(segment, capacity):
+    # Preserve the original evidence ID. Only the text sent to the model
+    # is divided, with each excerpt going into a separate request.
+    overhead = byte_size(compact_json(segment.model_copy(update={"text": ""}).model_dump(mode="json")))
+    capacity -= overhead
+    text = segment.text
+    while text:
+        low, high = 0, min(len(text), max(capacity, 0))
+        while low < high:
+            middle = (low + high + 1) // 2
+            if byte_size(compact_json(text[:middle])) - 2 <= capacity:
+                low = middle
+            else:
+                high = middle - 1
+        if not low:
+            raise AnalysisFailure("INPUT_TOO_LONG", "planning", [segment.segment_id])
+        if low < len(text):
+            word_break = text.rfind(" ", 0, low)
+            if word_break > 0:
+                low = word_break
+        yield segment.model_copy(update={"text": text[:low].rstrip()})
+        text = text[low:].lstrip()
+
+
 def plan_chunks(segments, prompt, chunk_segments=None):
     if chunk_segments is not None and chunk_segments < 1:
         raise ValueError("Invalid chunk segment limit")
     # A comma per segment except the first, plus the wrapper and system prompt.
     capacity = PROMPT_BUDGET - byte_size(prompt) - byte_size('{"segments":[]}')
-    sizes = [byte_size(compact_json(segment.model_dump(mode="json"))) + 1 for segment in segments]
+    excerpts, sizes = [], []
+    for segment in segments:
+        size = byte_size(compact_json(segment.model_dump(mode="json")))
+        if size <= capacity:
+            excerpts.append(segment)
+            sizes.append(size + 1)
+            continue
+        for excerpt in split_large_segment(segment, capacity):
+            excerpts.append(excerpt)
+            sizes.append(byte_size(compact_json(excerpt.model_dump(mode="json"))) + 1)
+    segments = excerpts
     chunks = []
     start = 0
     end = 0
     while end < len(segments):
-        if len(chunks) == MAX_CHUNKS:
-            raise AnalysisFailure("INPUT_TOO_LONG", "planning", [segments[start].segment_id])
         end = start
         remaining = capacity + 1
         while end < len(segments) and sizes[end] <= remaining:
             if chunk_segments is not None and end - start >= chunk_segments:
+                break
+            if end > start and segments[end - 1].segment_id == segments[end].segment_id:
                 break
             remaining -= sizes[end]
             end += 1
@@ -143,6 +176,7 @@ def plan_chunks(segments, prompt, chunk_segments=None):
             raise AnalysisFailure("INPUT_TOO_LONG", "planning", [segments[start].segment_id])
         chunks.append(segments[start:end])
         if (end < len(segments) and end - start > 1
+                and segments[end - 1].segment_id != segments[end].segment_id
                 and sizes[end - 1] + sizes[end] <= capacity + 1):
             start = end - 1
         else:
@@ -319,7 +353,7 @@ def retain_chunk_reviews(extractions, final):
     return final.model_copy(update={"needs_review": reviews})
 
 
-def merge_evidence(extractions, segments):
+def merge_evidence(extractions, segments, positions):
     candidate_ids = {
         segment_id
         for part in extractions for group in (part.events, part.tasks, part.contract_mentions) for item in group
@@ -332,7 +366,8 @@ def merge_evidence(extractions, segments):
     }
     seen = set()
     evidence = []
-    for segment in segments:
+    for segment_id in sorted(candidate_ids | context_ids, key=positions.__getitem__):
+        segment = segments[segment_id]
         value = (segment.speaker, segment.text)
         # Keep every candidate reference. Identical summary/review context
         # can share one turn in the prompt; interim reviews keep their IDs.
@@ -340,6 +375,100 @@ def merge_evidence(extractions, segments):
             evidence.append(segment)
             seen.add(value)
     return evidence
+
+
+def review_unmerged_parts(parts):
+    """Preserve findings when the remaining evidence cannot be compared together."""
+    heading = "구간별 요약 · 구간 간 일정·할 일 변경 및 취소 확인 필요"
+    omitted = "나머지 내용은 전사와 확인 항목에서 확인할 수 있습니다."
+    available = 4000 - len(heading) - len(omitted) - 2
+    lines = [heading]
+    ids = set()
+    for part in parts:
+        combined_ids = ids | set(part.summary.segment_ids)
+        if len(combined_ids) > 10 or len(part.summary.text) > available:
+            continue
+        lines.append(part.summary.text)
+        ids = combined_ids
+        available -= len(part.summary.text) + 1
+    if len(lines) - 1 < len(parts):
+        lines.append(omitted)
+    if not ids:
+        first = parts[0].summary
+        lines.insert(1, first.text[:available - 1] + "…")
+        ids.update(first.segment_ids)
+    return Extraction(
+        summary=Summary(text="\n".join(lines), segment_ids=sorted(ids)),
+        events=[
+            event if event.status == "cancelled" else event.model_copy(update={"status": "uncertain"})
+            for part in parts for event in part.events
+        ],
+        tasks=[],
+        contract_mentions=[item for part in parts for item in part.contract_mentions],
+        needs_review=[
+            item for part in parts for item in part.needs_review
+        ] + [
+            ReviewItem(reason=f"{task.title} 할 일의 변경·취소 및 기한 확인", segment_ids=task.segment_ids)
+            for part in parts for task in part.tasks
+        ],
+    )
+
+
+def reconcile_extractions(extractions, transcript, prompt, extract, requests):
+    positions = {segment.segment_id: index for index, segment in enumerate(transcript.segments)}
+    segments = {segment.segment_id: segment for segment in transcript.segments}
+    rules = prompt.partition("\n\n예시\n")[0]
+
+    def try_merge(parts, *, partitioned=False):
+        evidence = merge_evidence(parts, segments, positions)
+        content = transcript_content(evidence)
+        size = byte_size(content)
+        # Fit more original evidence by dropping examples before splitting
+        # the comparison. The extraction rules and response schema still apply.
+        system = prompt if byte_size(prompt) + size <= PROMPT_BUDGET else rules
+        if byte_size(system) + size > PROMPT_BUDGET:
+            return None
+        limited_comparison = partitioned or system != prompt
+        try:
+            joined = extract("merge", system, content, evidence)
+        except AnalysisFailure as error:
+            if error.code == "INCOMPLETE_RESPONSE" and requests[-1].done_reason == "length":
+                return None
+            if limited_comparison and error.code == "INVALID_EVIDENCE":
+                # A failed comparison adds no findings. Its individually
+                # validated inputs can still be presented for review.
+                return None
+            raise
+        joined = retain_chunk_reviews(parts, joined)
+        if not merge_preserves_evidence(parts, joined):
+            if limited_comparison:
+                return None
+            raise AnalysisFailure("INCOMPLETE_MERGE", "merge", [s.segment_id for s in evidence], requests)
+        return joined
+
+    # Prefer comparing all cited turns in their original order when they fit.
+    final = try_merge(extractions)
+    if final is not None:
+        return final
+    if len(extractions) == 2:
+        return review_unmerged_parts(extractions)
+
+    # Each successful comparison reduces the number of pending results.
+    pending = []
+    for part in extractions:
+        pending.append(part)
+        while len(pending) > 1:
+            joined = try_merge(pending[-2:], partitioned=True)
+            if joined is None:
+                break
+            pending[-2:] = [joined]
+    if len(pending) == 1:
+        return pending[0]
+    if 2 < len(pending) < len(extractions):
+        final = try_merge(pending, partitioned=True)
+        if final is not None:
+            return final
+    return review_unmerged_parts(pending)
 
 
 def normalize(extraction, transcript):
@@ -441,13 +570,7 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
         extractions.append(extract(f"chunk:{number}", prompt, transcript_content(chunk), chunk))
     final = extractions[0]
     if len(extractions) > 1:
-        evidence = merge_evidence(extractions, transcript.segments)
-        # Re-read the original evidence in call order. Repeating provisional
-        # JSON in the prompt can make the model copy superseded candidates.
-        final = extract("merge", prompt, transcript_content(evidence), evidence)
-        final = retain_chunk_reviews(extractions, final)
-        if not merge_preserves_evidence(extractions, final):
-            raise AnalysisFailure("INCOMPLETE_MERGE", "merge", [s.segment_id for s in evidence], requests)
+        final = reconcile_extractions(extractions, transcript, prompt, extract, requests)
     result = normalize(final, transcript)
     if time.monotonic() >= deadline:
         raise AnalysisFailure("TIMEOUT", "finalize", requests=requests)

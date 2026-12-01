@@ -295,7 +295,7 @@ class AnalyzerTests(unittest.TestCase):
             run = analyzer.analyze_transcript(transcript(T01))
             self.assertEqual(run.requests[0].prompt_bytes, exact)
         self.chat.reset_mock()
-        with patch.object(analyzer, "PROMPT_BUDGET", exact - 1):
+        with patch.object(analyzer, "PROMPT_BUDGET", analyzer.byte_size(prompt)):
             with self.assertRaisesRegex(analyzer.AnalysisFailure, "INPUT_TOO_LONG"):
                 analyzer.analyze_transcript(transcript(T01))
         self.chat.assert_not_called()
@@ -312,13 +312,92 @@ class AnalyzerTests(unittest.TestCase):
                     analyzer.analyze_transcript(transcript(T01, AGREEMENT), chunk_segments=1)
                 self.assertEqual(self.chat.call_count, 2)
 
-    def test_excess_plan_is_rejected_before_calling_ollama(self):
-        turns = transcript(T01, AGREEMENT)
-        with patch.object(analyzer, "MAX_CHUNKS", 1):
-            with self.assertRaisesRegex(analyzer.AnalysisFailure, "INPUT_TOO_LONG") as context:
-                analyzer.analyze_transcript(turns, chunk_segments=1)
-        self.assertEqual(context.exception.segment_ids, (2,))
-        self.chat.assert_not_called()
+    def test_more_than_eight_chunks_are_processed(self):
+        turns = transcript(*(T01 for _ in range(18)))
+        self.chat.side_effect = lambda **request: response(
+            [json.loads(request["messages"][1]["content"])["segments"][0]["segment_id"]]
+        )
+        run = analyzer.analyze_transcript(turns, chunk_segments=1)
+        self.assertEqual([request.segment_ids for request in run.requests if request.stage.startswith("chunk:")],
+                         [(number,) for number in range(1, 19)])
+
+    def test_eighteen_segments_with_oversized_combined_evidence_are_merged_in_batches(self):
+        turns = transcript(*(
+            ("A", f"{number}번 안건입니다. " + "자료 내용을 확인했습니다. " * 14)
+            for number in range(1, 18)
+        ), T01)
+        chunks = analyzer.plan_chunks(turns.segments, analyzer.load_system_prompt())
+
+        def reply(**request):
+            message = request["messages"][1]["content"]
+            if len((request["messages"][0]["content"] + message).encode()) > analyzer.PROMPT_BUDGET:
+                self.fail("Ollama request exceeds its byte budget")
+            ids = [segment["segment_id"] for segment in json.loads(message)["segments"]]
+            summary_ids = ids if self.chat.call_count <= len(chunks) else sorted({ids[0], ids[-1]})
+            return response(summary_ids, events=[event([18])] if 18 in ids else [])
+
+        self.chat.side_effect = reply
+        run = analyzer.analyze_transcript(turns)
+        self.assertEqual(run.result.events[0].segment_ids, [18])
+        self.assertEqual(run.result.events[0].end_at.hour, 16)
+        self.assertGreater(sum(request.stage == "merge" for request in run.requests), 1)
+        self.assertEqual({i for request in run.requests if request.stage.startswith("chunk:")
+                          for i in request.segment_ids}, set(range(1, 19)))
+
+    def test_dense_evidence_preserves_review_without_approvable_times(self):
+        turns = transcript(
+            ("A", T01[1] + " 첫 안건을 검토합니다." * 68),
+            ("B", "네, 방금 회의는 취소하겠습니다. 제가 표를 드리겠습니다." + " 두 번째 안건입니다." * 70),
+        )
+        task = {"title": "표 전달", "status": "confirmed", "deadline_text": None,
+                "assignee_segment_id": 2, "segment_ids": [2]}
+        self.chat.side_effect = [
+            response([1], events=[event([1])]),
+            response([2], events=[event([2], date=None, time=None, status="cancelled")], tasks=[task]),
+        ]
+        result = analyzer.analyze_transcript(turns).result
+        output = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
+        self.assertEqual(self.chat.call_count, 2)
+        self.assertIn("구간별 요약", output["summary"]["text"])
+        self.assertEqual([item["end"] for item in output["events"]], [None])
+        self.assertEqual(output["tasks"], [])
+        self.assertTrue(any(row["segment_ids"] == [2] and "표 전달" in row["reason"]
+                            for row in output["needs_review"]))
+
+    def test_large_segment_is_sliced_without_changing_its_evidence_id(self):
+        speech = "자료를 확인했습니다." * 160 + " 마지막 발화입니다."
+        turns = transcript(("A", speech))
+        self.chat.return_value = response([1])
+        run = analyzer.analyze_transcript(turns)
+        self.assertGreater(len(run.requests), 1)
+        self.assertTrue(all(request.stage.startswith("chunk:") and request.segment_ids == (1,)
+                            for request in run.requests))
+        excerpts = [json.loads(call.kwargs["messages"][1]["content"])["segments"][0]["text"]
+                    for call in self.chat.call_args_list]
+        self.assertEqual("".join(excerpts).replace(" ", ""), speech.replace(" ", ""))
+
+    def test_merge_response_length_keeps_completed_parts_for_review(self):
+        self.chat.side_effect = [response([1], events=[event([1])]), response([2]),
+                                 response([1, 2], done_reason="length")]
+        run = analyzer.analyze_transcript(transcript(T01, AGREEMENT), chunk_segments=1)
+        self.assertEqual(self.chat.call_count, 3)
+        self.assertEqual(run.result.events[0].status, "uncertain")
+        self.assertIn("구간별 요약", run.result.summary.text)
+
+    def test_shortened_merge_that_loses_evidence_keeps_checked_parts(self):
+        turns = transcript(
+            ("A", T01[1] + " 첫 안건을 검토합니다." * 45),
+            ("B", AGREEMENT[1] + " 두 번째 안건입니다." * 45),
+        )
+        for merge_reply in (response([2]), response([2], events=[event([99])])):
+            with self.subTest(merge_reply=merge_reply):
+                self.chat.reset_mock()
+                self.chat.side_effect = [response([1], events=[event([1])]), response([2]), merge_reply]
+                run = analyzer.analyze_transcript(turns)
+                self.assertEqual(self.chat.call_count, 3)
+                self.assertNotIn("\n\n예시\n", self.chat.call_args.kwargs["messages"][0]["content"])
+                self.assertEqual([item.segment_ids for item in run.result.events], [[1]])
+                self.assertEqual(run.result.events[0].status, "uncertain")
 
     def test_finished_model_response_at_whole_analysis_deadline_is_discarded(self):
         self.chat.return_value = response([1])
