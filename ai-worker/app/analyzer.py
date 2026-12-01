@@ -18,7 +18,7 @@ from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Ta
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v7"
+PROMPT_VERSION = "analysis-v8"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 MAX_CHUNKS = 8
@@ -30,6 +30,11 @@ PROMPT_BUDGET = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - TEMPLATE_TOKENS
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 ORDINAL = re.compile(r"(?:첫|두|세|네|[0-9]+)\s*번째")
 EVENT_VALUE_FIELDS = ("date_text", "time_text")
+TEMPORAL_REVIEW_LABELS = {
+    "date_text": "일정 날짜",
+    "time_text": "일정 시각",
+    "deadline_text": "할 일 기한",
+}
 
 
 def compact_json(value):
@@ -239,6 +244,40 @@ def ungrounded_fields(extraction, segments):
             yield from unmatched_fields(item, fields, segments)
 
 
+def review_unmatched_times(extraction, segments):
+    """Keep an unresolved proposal and its own citations without its unsupported values."""
+    updates = {}
+    reviews = []
+    for group, fields in (("events", EVENT_VALUE_FIELDS), ("tasks", ("deadline_text",))):
+        items = []
+        for item in getattr(extraction, group):
+            # Resolving a cancellation requires keeping the strict association checks.
+            missing = ([] if item.status == "cancelled"
+                       else [field for field, _ in unmatched_fields(item, fields, segments)])
+            if missing:
+                label = "·".join(TEMPORAL_REVIEW_LABELS[field] for field in missing)
+                reviews.append(ReviewItem(
+                    reason=f"인용 구간에서 {label} 확인이 필요합니다.",
+                    segment_ids=item.segment_ids,
+                ))
+                item = item.model_copy(update=dict.fromkeys(missing) | {"status": "uncertain"})
+            items.append(item)
+        updates[group] = items
+    if not reviews:
+        return extraction
+
+    # The draft summary can repeat the same unsupported values. Show cited
+    # excerpts instead of carrying its assertions into the recovered result.
+    excerpts = [f"“{text[:300]}{'…' if len(text) > 300 else ''}”"
+                for text in evidence_texts(extraction.summary, segments)]
+    summary = extraction.summary.model_copy(update={
+        "text": "시각 확인이 필요한 후보가 있습니다. 인용한 전사 발췌\n" + "\n".join(excerpts),
+    })
+    return extraction.model_copy(update=updates | {
+        "summary": summary, "needs_review": [*extraction.needs_review, *reviews],
+    })
+
+
 def merge_duplicates(items):
     merged = []
     for item in items:
@@ -313,7 +352,7 @@ def normalize(extraction, transcript):
     unique_events = merge_duplicates(extraction.events)
     for event in unique_events:
         evidence = evidence_texts(event, segments)
-        if len(unique_events) == 1:
+        if len(unique_events) == 1 and event.status != "uncertain":
             event, changed = revised_event(event, local_date, evidence)
             if changed and event.status == "confirmed" and event.date_text not in summary.text:
                 text = f"{summary.text} {event.title} 일정은 {event.date_text}로 변경되었습니다."
@@ -391,6 +430,7 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
             raise AnalysisFailure("INVALID_EVIDENCE", stage, scope, requests)
         result = resolve_cancellation(result, scope)
         result = separate_ordinal_evidence(result, scope)
+        result = review_unmatched_times(result, scope)
         mismatches = tuple(ungrounded_fields(result, scope))
         if mismatches:
             raise AnalysisFailure("UNGROUNDED_VALUE", stage, scope, requests, ungrounded_fields=mismatches)
