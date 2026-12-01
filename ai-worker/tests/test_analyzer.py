@@ -14,6 +14,7 @@ sys.path.insert(0, str(WORKER_ROOT.parent / "src"))
 from app import analyzer
 from app.evaluate_analysis import load_cases, make_transcript, score
 from app.schemas import CallAnalysis, Extraction, Transcript
+from app.worker_engine import analysis_payload
 from callops.processing.transcript import validate_result
 
 
@@ -105,7 +106,7 @@ class AnalyzerTests(unittest.TestCase):
             (response([1], done_reason="length"), "INCOMPLETE_RESPONSE"),
             (response([99]), "INVALID_EVIDENCE"),
             (response([1, 1]), "INVALID_EVIDENCE"),
-            (response([1], events=[event([1], date="2026년 9월 24일")]), "UNGROUNDED_VALUE"),
+            (response([1], contracts=[{"text": "가격은 삼만 원입니다.", "segment_ids": [1]}]), "UNGROUNDED_VALUE"),
             (response([1], events=[event([1], status="approved")]), "INVALID_JSON"),
         ):
             with self.subTest(code=code):
@@ -128,10 +129,11 @@ class AnalyzerTests(unittest.TestCase):
         for ids, time in (([1, 2, 3], "오후 3시부터 4시까지"), ([1, 3], "오후  3시부터 4시까지")):
             with self.subTest(ids=ids):
                 self.chat.return_value = response([1, 2, 3], events=[event(ids, date="9월 22일", time=time)])
-                with self.assertRaisesRegex(analyzer.AnalysisFailure, "^UNGROUNDED_VALUE$") as failure:
-                    analyzer.analyze_transcript(turns)
-                self.assertEqual(failure.exception.stage, "chunk:1")
-                self.assertEqual(failure.exception.ungrounded_fields, (("time_text", tuple(ids)),))
+                result = analyzer.analyze_transcript(turns).result
+                self.assertIsNone(result.events[0].time_text)
+                self.assertEqual(result.events[0].segment_ids, ids)
+                self.assertTrue(any(item.segment_ids == ids and "일정 시각" in item.reason
+                                    for item in result.needs_review))
 
         self.chat.return_value = response([1, 2, 3], events=[
             event([1, 2, 3], date="9월 22일", time="오후  3시부터 4시까지"),
@@ -153,10 +155,14 @@ class AnalyzerTests(unittest.TestCase):
         task = {"title": "표 전달", "status": "confirmed", "deadline_text": "금요일 오후 2시까지",
                 "assignee_segment_id": 3, "segment_ids": [3, 4]}
         self.chat.return_value = response([1, 2, 3, 4], events=[meeting], tasks=[task])
-        with self.assertRaisesRegex(analyzer.AnalysisFailure, "^UNGROUNDED_VALUE$") as failure:
-            analyzer.analyze_transcript(turns)
-        self.assertEqual(failure.exception.ungrounded_fields,
-                         (("time_text", (1, 2)), ("deadline_text", (3, 4))))
+        recovered = analyzer.analyze_transcript(turns).result
+        self.assertIsNone(recovered.events[0].time_text)
+        self.assertIsNone(recovered.tasks[0].deadline_text)
+        self.assertEqual(recovered.events[0].date_text, "9월 22일")
+        self.assertTrue(any(item.segment_ids == [1, 2] and "일정 시각" in item.reason
+                            for item in recovered.needs_review))
+        self.assertTrue(any(item.segment_ids == [3, 4] and "할 일 기한" in item.reason
+                            for item in recovered.needs_review))
 
         self.chat.return_value = response(
             [1, 2, 3, 4], events=[meeting | {"time_text": None}], tasks=[task | {"deadline_text": None}],
@@ -378,3 +384,48 @@ class AnalyzerTests(unittest.TestCase):
         turns = transcript(T01, ("B", "방금 정한 다른 회의는 취소합니다."))
         with self.assertRaisesRegex(analyzer.AnalysisFailure, "UNGROUNDED_VALUE"):
             analyzer.analyze_transcript(turns)
+
+    def test_bad_date_and_deadline_keep_reviewable_candidates_without_borrowing_evidence(self):
+        turns = transcript(
+            ("A", "9월 24일은 별도 견본 점검일입니다."),
+            ("B", "회의실 예약은 내일 오후 2시까지 하겠습니다."),
+            ("A", "견본 제작비는 삼만 원입니다."),
+            ("B", "제가 표를 보내겠습니다. 기한은 나중에 알려주세요."),
+            ("A", "회의 시각은 오전 9시부터 10시까지입니다. 날짜는 다시 확인하죠."),
+        )
+        unsupported_date = "9월 24일"
+        unsupported_deadline = "내일 오후 2시까지"
+        self.chat.return_value = response(
+            [4, 5], events=[event([5], date=unsupported_date, time="오전 9시부터 10시까지")],
+            tasks=[{"title": "표 전달", "status": "confirmed", "deadline_text": unsupported_deadline,
+                    "assignee_segment_id": 4, "segment_ids": [4]}],
+            contracts=[{"text": "견본 제작비는 삼만 원입니다.", "segment_ids": [3]}],
+        )
+        draft = json.loads(self.chat.return_value.message.content)
+        draft["summary"]["text"] = f"회의 날짜는 {unsupported_date}, 표 전달 기한은 {unsupported_deadline}."
+        self.chat.return_value.message.content = json.dumps(draft)
+
+        result = analyzer.analyze_transcript(turns).result
+        meeting, task = result.events[0], result.tasks[0]
+        self.assertEqual((meeting.date_text, meeting.time_text, meeting.segment_ids),
+                         (None, "오전 9시부터 10시까지", [5]))
+        self.assertEqual((task.deadline_text, task.due_at, task.segment_ids), (None, None, [4]))
+        self.assertIsNone(meeting.start_at)
+        self.assertIsNone(meeting.end_at)
+        self.assertNotIn(unsupported_date, result.summary.text)
+        self.assertNotIn(unsupported_deadline, result.summary.text)
+        self.assertEqual(result.contract_mentions[0].segment_ids, [3])
+        self.assertTrue(any(item.segment_ids == [5] and "날짜" in item.reason for item in result.needs_review))
+        self.assertTrue(any(item.segment_ids == [4] and "기한" in item.reason for item in result.needs_review))
+
+        payload = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
+        self.assertEqual(payload["events"][0]["segment_ids"], [5])
+        self.assertIsNone(payload["events"][0]["start"])
+        self.assertIsNone(payload["events"][0]["end"])
+        self.assertEqual(payload["tasks"], [{"title": "표 전달", "due_at": None, "segment_ids": [4]}])
+        envelope = dict(payload, schema_version=2, synthetic=False, input_artifact_version=1, input_sha256="0" * 64,
+                        job_id="00000000-0000-0000-0000-000000000001",
+                        attempt_id="00000000-0000-0000-0000-000000000002",
+                        input_artifact_id="00000000-0000-0000-0000-000000000003")
+        self.assertEqual(validate_result(envelope, "ANALYSIS", 5), envelope)
+        self.chat.assert_called_once()
