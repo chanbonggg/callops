@@ -4,7 +4,7 @@
 
 현재는 **P1~P3 서버 기반, 전사·검색·질문, 일정·할 일 후보 검토, 직접 입력 일정·할 일, 모의 Calendar 양방향 동기화, 30일·90일 만료 정리**를 구현했습니다. D5 로컬 시험에서는 업무 승인된 합성 WAV를 실제 GPU 워커 한 대로 처리해 전사·AI 요약·근거가 붙은 후보를 확인했습니다. 실제 결과를 제출할 워커는 시험 서버에서 명시적으로 지정합니다. [D5 검증](docs/02-desktop.md#2026-11-25-d5-로컬-워커-검증)
 
-홈서버에서 CallOps 웹과 전용 PostgreSQL을 실행합니다. 공용 n8n을 설치했고 CallOps 웹의 공개 HTTPS에서 소유자 계정으로 로그인과 로그아웃을 확인했습니다. 홈서버와 GPU 워커의 VPN 연결, 갤럭시 실기기, 실제 Google Calendar, CallOps 알림 연동은 후속 검증입니다. [CallOps 접속](https://callops.finel.co.kr/) · [진행 체크리스트](docs/progress-checklist.md) · [n8n 접속 안내](docs/03-server.md#최초-관리-접속) · [홈서버 접속 및 운영](docs/home-server-deployment.md)
+홈서버에서 CallOps 웹과 전용 PostgreSQL을 실행합니다. 공용 n8n을 설치했고 CallOps 웹의 공개 HTTPS에서 소유자 계정으로 로그인과 로그아웃을 확인했습니다. 별도 시험 스택에서는 VPN·HTTPS로 실제 GPU 워커를 연결해 합성 통화의 전사와 질문 답변을 확인했습니다. 운영 스택의 GPU 연동과 갤럭시 실기기, 실제 Google Calendar, CallOps 알림 연동은 후속 검증입니다. [CallOps 접속](https://callops.finel.co.kr/) · [기본 워커 재검증](docs/progress-checklist.md#2026-11-26-기본-워커-재검증) · [n8n 접속 안내](docs/03-server.md#최초-관리-접속) · [홈서버 접속 및 운영](docs/home-server-deployment.md)
 
 업무 승인 전 통화 상대·실제 통화 시각을 입력하고 상대·날짜로 검색할 수 있습니다.
 
@@ -22,7 +22,7 @@
 
 통화 목록의 **할 일 목록**에서 제목만으로 할 일을 추가하고, 한국 시간 기준 기한을 수정하거나 비우고, 완료하거나 삭제할 수 있습니다. [할 일 화면](docs/p2-p3-server.md#직접-입력-할-일-화면) · [할 일 API](docs/p2-p3-server.md#직접-입력-할-일-api)
 
-데스크톱에서는 Whisper `large-v3`의 GPU 전사와 알려진 두 화자의 구간 표시, Qwen3 8B 분석을 로컬에서 시험했습니다. 실제 통화의 화자 전환과 홈서버 VPN 연결은 배포 환경에서 검증합니다. [데스크톱 전사 검증](docs/02-desktop.md#2026-11-23-d3-화자-구분과-전사-재검증) · [AI 실행 안내](ai-worker/README.md)
+데스크톱에서는 Whisper `large-v3`의 GPU 전사와 알려진 두 화자의 구간 표시, Qwen3 8B 분석을 로컬에서 시험했습니다. 실제 통화의 화자 전환은 실기기 시험에서 확인합니다. [데스크톱 전사 검증](docs/02-desktop.md#2026-11-23-d3-화자-구분과-전사-재검증) · [AI 실행 안내](ai-worker/README.md)
 
 화자가 표시된 합성 전사의 일정·할 일 후보 추출은 고정 시험 57/57을 통과했습니다. BGE-M3 검색과 Qwen 답변은 기존 최종 20문항의 재평가에서 17/20을 기록했습니다. [D4 추출 결과](docs/02-desktop.md#2026-11-24-d4-추출-고정-평가) · [검색 재평가 결과](docs/02-desktop.md#2026-11-25-d4-검색-재평가)
 
