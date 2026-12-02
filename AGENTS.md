@@ -1,26 +1,54 @@
 # CallOps 작업 지침
 
-## 시작점
+## 공통 시작점
 
-- [README](README.md) → [하네스와 단계별 완료 기준](docs/harness.md)을 먼저 읽는다.
-- 기능·상태·보관 계약의 기준은 [프로젝트 계획](docs/01-project.md)이다. 해당 F/P 절만 추가로 읽는다.
-- GPU 설치는 [데스크톱 계획](docs/02-desktop.md), 공용 n8n은 [서버 계획](docs/03-server.md)을 따른다.
-- 구현 이력과 다음 작업은 [전체 진행 체크리스트](docs/progress-checklist.md)를 확인한다. 사용자가 이미 승인한 범위의 구현 승인은 반복 요청하지 않는다.
+1. [README](README.md)에서 프로젝트 개요와 [확정된 원칙](README.md#확정된-원칙)을 확인한다.
+2. [하네스의 실행 절](docs/harness.md#실행)을 읽고, 이번 작업에 적용되는 [단계별 완료 기준](docs/harness.md#p1p3-완료-증거)을 확인한다.
 
-## 모듈별 작업 지침
+## 작업에 필요한 문서 찾기
 
-현재 서버는 Starlette·Uvicorn과 PostgreSQL을 사용하는 모듈러 모놀리스다. 앱 조립과 공통 HTTP 설정은 [web.py](src/callops/web.py), 마이그레이션과 DB 시작 검사는 [db.py](src/callops/db.py)에 있다.
+공통 시작점을 확인한 뒤 작업 대상이 명확하면 해당 모듈의 `AGENTS.md`와 관련 코드를 읽는다. 시작점을 찾거나 여러 모듈에 걸쳐 작업할 때는 [작업별 문서 목차](context/README.md)에서 해당 행의 첫 참조를 연다. 추가 문서는 계약·검증 기준·기술 제약을 확인해야 할 때 관련 절만 읽는다. 긴 문서는 제목을 검색해 해당 구간부터 확인한다.
 
-- 웹 요청은 [인증](src/callops/auth/AGENTS.md), [통화](src/callops/calls/AGENTS.md), [전사 검색](src/callops/search/AGENTS.md), [일정](src/callops/schedule/AGENTS.md) 지침을 따른다.
-- 할 일 목록·편집은 [화면·API 공통 구현](src/callops/tasks.py), 통화에서 나온 후보의 저장·승인은 [후보 구현](src/callops/task_candidates.py)과 [후보 검토 계약](docs/p2-p3-server.md#통화에서-나온-할-일-후보-검토)에서 시작한다.
-- 서버 작업 큐는 [처리](src/callops/processing/AGENTS.md), 로컬 모델 실험은 [데스크톱 AI](ai-worker/AGENTS.md)에서 시작한다.
+기능·상태·보관 계약은 [프로젝트 계획](docs/01-project.md)의 해당 절을 따른다. 구현 현황과 다음 단계가 필요한 작업에서는 [진행 체크리스트](docs/progress-checklist.md)의 해당 항목을 확인한다. 사용자가 이미 승인한 범위의 구현 승인은 반복 요청하지 않는다.
+
+## 빌드·실행·테스트
+
+저장소 루트에서 Python 3.12 환경으로 실행한다. 로컬 서버는 [서버 의존성](requirements.txt)을 설치한 뒤 소스에서 실행한다. 컨테이너 빌드는 [앱 Dockerfile](deploy/server/Dockerfile)을 사용한다.
+
+```text
+python -m pip install -r requirements.txt
+docker build -f deploy/server/Dockerfile -t local/callops:current .
+```
+
+아래 명령에서 경로는 환경에 맞게 지정한다. 로컬 서버 실행 전에 전용 PostgreSQL과 역할을 준비하고, 역할별 환경 설정을 주입한다. [로컬 설정과 TLS](context/deployment.md#로컬-실행)
+
+```text
+python scripts/manage.py migrate
+python scripts/manage.py check
+python scripts/manage.py serve --cert <인증서-절대-경로> --key <개인키-절대-경로>
+```
+
+기본 하네스에는 추가 패키지가 필요 없다. 서버 통합 검사에는 서버 의존성과 pgvector가 설치된 PostgreSQL이 필요하다. 워커 모의 검사는 별도의 [D1 Python 환경](ai-worker/README.md#gpu-없이-코드-검사)에서 실행한다.
+
+```text
+python scripts/check.py
+python scripts/test_postgres.py --pg-bin <PostgreSQL-bin-경로> --phase P3
+python -m unittest discover -s ai-worker/tests -v
+```
+
+## 코드 관례
+
+- 웹 엔드포인트는 기능 모듈의 `routes(...)`에서 Starlette `Route`로 정의하고 `web.create_app()`에서 조립한다. 화면은 Jinja2 템플릿을 사용한다.
+- DB를 쓰는 기능은 기존 서비스의 트랜잭션 경계를 따르고 psycopg의 `%s` 매개변수로 값을 넘긴다. 시간에 의존하는 로직은 서비스에 주입한 시계를 사용한다.
+- 브라우저 입력은 공통 인증·CSRF 처리 결과를 사용한다. 사용자에게 보낼 오류 메시지에 SQL, 원문, 파일명, 비밀값을 넣지 않는다. [HTTP 계약](context/api-rules.md)
+- 테스트는 `unittest`와 `test_*.py`를 사용한다. 서버 상태 전이는 해당 단계의 실제 DB 테스트에서 검증한다.
 
 ## 개발 루프
 
 1. `git status --short`와 관련 코드·명세를 확인하고 기존 변경을 보존한다.
 2. 이번 변경의 입력·상태 전이·실패 조건을 정한다. 명세를 바꾸면 코드와 함께 갱신한다.
 3. 실제 구현을 호출하는 가장 작은 실패 재현 테스트를 작성하고 수정한다. 명세를 흉내 낸 별도 상태 머신을 테스트 대상으로 만들지 않는다.
-4. `python scripts/check.py`를 실행한다. 서버 기능 변경은 `python scripts/test_postgres.py --pg-bin <PostgreSQL-bin-경로> --phase P3`로 임시 PostgreSQL을 준비해 검증한다. 변경 범위에 따라 `P1` 또는 `P2`를 선택할 수 있다. [검사 안내](docs/harness.md#실행)
+4. 문서 변경을 포함해 `python scripts/check.py`를 실행한다. 서버 동작을 변경하면 `python scripts/test_postgres.py --pg-bin <PostgreSQL-bin-경로> --phase P3`로 임시 PostgreSQL 단계 검사도 실행한다. 변경 범위에 따라 `P1` 또는 `P2`를 선택할 수 있다. [검사 안내](docs/harness.md#실행)
 5. 변경·실행한 검사·미검증 경계를 보고한다. 누락/skip/환경 부재를 성공으로 보고하지 않는다.
 
 ## 반드시 유지할 경계
@@ -43,4 +71,6 @@
 
 근거: [공식 AGENTS.md 안내](https://learn.chatgpt.com/docs/agent-configuration/agents-md). 이 파일은 탐색과 실행 규칙이며 전체 제품 명세를 복제하지 않는다.
 
-# 무엇이든 수행 후 문서파일을 최신화 해야 하는 경우 최신화 진행. /docs 디렉토리 뿐 아니라 각 모듈의 agents.md도 포함
+## 문서 유지
+
+작업 후 루트 및 해당 모듈의 `AGENTS.md`와 관련된 `docs/`, `context/`, `skills/`, `memory/` 문서를 검토한다. 동작이나 계약이 달라지면 해당 문서의 기존 절을 갱신한다. 작업 기록은 이력용으로 지정된 문서에만 남긴다.
