@@ -144,6 +144,61 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(actual.end_at.isoformat(), "2026-09-22T16:00:00+09:00")
         self.assertEqual(actual.segment_ids, [1, 2, 3])
 
+    def test_grounded_calendar_weekdays_and_korean_hours_are_normalized(self):
+        turns = transcript(
+            ("A", "이천이십육년 십 이월 구일 수요일 오후 두 시에 점검합니다."),
+            ("B", "제가 십이월 십일 목요일 오후 다섯 시까지 표를 공유하겠습니다."),
+            call_started_at="2026-12-07T09:00:00+09:00",
+        )
+        deadline = "십이월 십일 목요일 오후 다섯 시까지"
+        self.chat.return_value = response(
+            [1, 2], events=[event([1], date="12월 9일", time="수요일 오후 두 시")],
+            tasks=[{"title": "표 공유", "status": "confirmed", "deadline_text": "십이월 십일 목요일 오후 다섯시까지",
+                    "assignee_segment_id": 2, "segment_ids": [2]}],
+        )
+        result = analyzer.analyze_transcript(turns).result
+        meeting, = result.events
+        task, = result.tasks
+        self.assertEqual(meeting.start_at.isoformat(), "2026-12-09T14:00:00+09:00")
+        self.assertIsNone(meeting.end_at)
+        self.assertEqual(meeting.date_text, "이천이십육년 십 이월 구일 수요일")
+        self.assertEqual(meeting.segment_ids, [1])
+        self.assertEqual(task.due_at.isoformat(), "2026-12-10T17:00:00+09:00")
+        self.assertEqual((task.deadline_text, task.segment_ids), (deadline, [2]))
+
+    def test_grounded_but_ambiguous_or_inconsistent_dates_and_hours_remain_unresolved(self):
+        for date, time in (
+            ("수요일", "오후 두 시"),
+            ("12월 9일 목요일", "오후 두 시"),
+            ("12월 9일 수요일", "두 시"),
+        ):
+            with self.subTest(date=date, time=time):
+                turns = transcript(("A", f"{date} {time}에 점검합니다."),
+                                   call_started_at="2026-12-07T09:00:00+09:00")
+                self.chat.return_value = response([1], events=[event([1], date=date, time=time)])
+                result = analyzer.analyze_transcript(turns).result
+                meeting, = result.events
+                self.assertIsNone(meeting.start_at)
+                self.assertEqual((meeting.date_text, meeting.time_text), (date, time))
+                self.assertEqual(result.needs_review[0].segment_ids, [1])
+
+    def test_weekday_requires_a_unique_cited_date_and_range_requires_period(self):
+        dated = ("A", "십이월 구일 수요일 오후 세시부터 세 시 반까지 점검합니다.")
+        meeting = event([1], date="수요일", time="오후 세시부터 세 시 반까지")
+        self.chat.return_value = response([1], events=[meeting])
+        result = analyzer.analyze_transcript(transcript(dated, call_started_at="2026-12-07T09:00:00+09:00"))
+        actual, = result.result.events
+        self.assertEqual(actual.start_at.isoformat(), "2026-12-09T15:00:00+09:00")
+        self.assertEqual(actual.end_at.isoformat(), "2026-12-09T15:30:00+09:00")
+
+        alternative = ("B", "십이월 십육일 수요일도 가능합니다.")
+        self.chat.return_value = response([1, 2], events=[meeting | {"segment_ids": [1, 2]}])
+        result = analyzer.analyze_transcript(
+            transcript(dated, alternative, call_started_at="2026-12-07T09:00:00+09:00"),
+        ).result
+        self.assertIsNone(result.events[0].start_at)
+        self.assertEqual(result.needs_review[0].segment_ids, [1, 2])
+
     def test_split_range_and_deadline_can_remain_unresolved(self):
         turns = transcript(
             ("A", "회의는 9월 22일 오후 3시부터"),
@@ -238,6 +293,74 @@ class AnalyzerTests(unittest.TestCase):
                                              chunk_segments=1).result
         self.assertEqual([item.segment_ids for item in result.needs_review], [[1, 2], [3]])
         self.assertEqual(len(result.contract_mentions), 2)
+
+    def test_merge_can_move_a_declined_event_to_review_and_keep_one_final_delivery(self):
+        turns = transcript(
+            ("A", "화요일 오전 10시에 점검 회의를 하면 어떨까요?"),
+            ("B", "화요일 회의는 어렵습니다. 제가 대신 내일 오후 2시까지 사진을 찍어 보내겠습니다."),
+        )
+        task = {"title": "사진 촬영 및 전달", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
+                "assignee_segment_id": 2, "segment_ids": [2]}
+        self.chat.side_effect = [
+            response([1], events=[event([1], date="화요일", time="오전 10시", status="proposed")]),
+            response([2], tasks=[task | {"title": "사진 촬영"}, task | {"title": "사진 전달"}]),
+            response([1, 2], tasks=[task], reviews=[{"reason": "회의 시각 미합의", "segment_ids": [1, 2]}]),
+        ]
+        run = analyzer.analyze_transcript(turns, chunk_segments=1)
+        actual, = run.result.tasks
+        self.assertEqual(run.result.events, [])
+        self.assertEqual(actual.due_at.isoformat(), "2026-09-20T14:00:00+09:00")
+        self.assertEqual(actual.segment_ids, [2])
+        self.assertEqual(run.result.needs_review[0].segment_ids, [1, 2])
+
+    def test_deliverable_title_is_reviewed_without_removing_attended_meeting(self):
+        turns = transcript(
+            ("A", "제가 내일 오후 2시까지 검토 문서를 공유하겠습니다."),
+            ("B", "모두 참석하는 문서 공유 회의는 내일 오후 4시로 확정합니다."),
+        )
+        task = {"title": "검토 문서 공유", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
+                "assignee_segment_id": 1, "segment_ids": [1]}
+        self.chat.return_value = response([1, 2], events=[
+            event([1], date="내일", time="오후 2시") | {"title": "검토 문서 공유 일정"},
+            event([2], date="내일", time="오후 4시") | {"title": "검토 문서 공유 회의"},
+        ], tasks=[task])
+        result = analyzer.analyze_transcript(turns).result
+        self.assertEqual([item.segment_ids for item in result.events], [[2]])
+        self.assertEqual([item.segment_ids for item in result.tasks], [[1]])
+        self.assertTrue(any(item.segment_ids == [1] and "분류 확인" in item.reason for item in result.needs_review))
+
+    def test_merge_restores_a_grounded_deadline_for_the_identical_task_only(self):
+        turns = transcript(
+            ("A", "제가 내일 오후 3시까지 검토표를 공유하겠습니다."),
+            ("B", "제가 오늘 오전 10시까지 통계를 보내겠습니다."),
+        )
+        task = {"title": "통계 전달", "status": "confirmed", "deadline_text": "오늘 오전 10시까지",
+                "assignee_segment_id": 2, "segment_ids": [2]}
+        wrong_deadline = "내일 오후 3시까지"
+        for title, expected in (("통계 전달", "2026-09-19T10:00:00+09:00"), ("통계 작성", None)):
+            with self.subTest(title=title):
+                self.chat.side_effect = [
+                    response([1]), response([2], tasks=[task]),
+                    response([1, 2], tasks=[task | {"title": title, "deadline_text": wrong_deadline}]),
+                ]
+                actual, = analyzer.analyze_transcript(turns, chunk_segments=1).result.tasks
+                self.assertEqual(actual.due_at.isoformat() if actual.due_at else None, expected)
+                self.assertEqual(actual.segment_ids, [2])
+
+    def test_split_handoff_with_explicit_adjacent_correction_keeps_one_task(self):
+        turns = transcript(
+            ("A", "제가 내일 오후 4시까지 표를 정리할게요."),
+            ("A", "한 시간 당겨서 내일 오후 3시까지 표를 보내겠습니다."),
+        )
+        task = {"title": "표 정리", "status": "confirmed", "deadline_text": "내일 오후 3시까지",
+                "assignee_segment_id": 1, "segment_ids": [1]}
+        self.chat.return_value = response([1, 2], tasks=[
+            task, task | {"title": "표 정리 및 전달", "assignee_segment_id": 2, "segment_ids": [2]},
+        ])
+        result = analyzer.analyze_transcript(turns).result
+        actual, = result.tasks
+        self.assertEqual((actual.title, actual.assignee_segment_id, actual.segment_ids), ("표 정리 및 전달", 1, [1, 2]))
+        self.assertEqual(actual.due_at.isoformat(), "2026-09-20T15:00:00+09:00")
 
     def test_chunk_cannot_cite_id_outside_its_input(self):
         self.chat.return_value = response([2])
@@ -347,7 +470,7 @@ class AnalyzerTests(unittest.TestCase):
     def test_dense_evidence_preserves_review_without_approvable_times(self):
         turns = transcript(
             ("A", T01[1] + " 첫 안건을 검토합니다." * 68),
-            ("B", "네, 방금 회의는 취소하겠습니다. 제가 표를 드리겠습니다." + " 두 번째 안건입니다." * 70),
+            ("B", "네, 방금 회의는 취소하겠습니다. 제가 표를 드리겠습니다." + " 두 번째 안건입니다." * 80),
         )
         task = {"title": "표 전달", "status": "confirmed", "deadline_text": None,
                 "assignee_segment_id": 2, "segment_ids": [2]}
@@ -355,7 +478,11 @@ class AnalyzerTests(unittest.TestCase):
             response([1], events=[event([1])]),
             response([2], events=[event([2], date=None, time=None, status="cancelled")], tasks=[task]),
         ]
-        result = analyzer.analyze_transcript(turns).result
+        chunk_budget = analyzer.byte_size(analyzer.load_system_prompt()) + max(
+            analyzer.byte_size(analyzer.transcript_content([s])) for s in turns.segments
+        )
+        with patch.object(analyzer, "PROMPT_BUDGET", chunk_budget):
+            result = analyzer.analyze_transcript(turns).result
         output = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
         self.assertEqual(self.chat.call_count, 2)
         self.assertIn("구간별 요약", output["summary"]["text"])
@@ -398,6 +525,24 @@ class AnalyzerTests(unittest.TestCase):
                 self.assertNotIn("\n\n예시\n", self.chat.call_args.kwargs["messages"][0]["content"])
                 self.assertEqual([item.segment_ids for item in run.result.events], [[1]])
                 self.assertEqual(run.result.events[0].status, "uncertain")
+
+    def test_shortened_merge_keeps_a_delivery_and_routes_uncovered_proposal_to_review(self):
+        turns = transcript(
+            ("A", T01[1] + " 첫 안건을 검토합니다." * 45),
+            ("B", "제가 내일 오후 2시까지 사진을 보내겠습니다." + " 다음 안건을 검토합니다." * 45),
+        )
+        task = {"title": "사진 전달", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
+                "assignee_segment_id": 2, "segment_ids": [2]}
+        self.chat.side_effect = [
+            response([1], events=[event([1], status="proposed")]),
+            response([2], tasks=[task]),
+            response([2], tasks=[task]),
+        ]
+        result = analyzer.analyze_transcript(turns).result
+        self.assertEqual(result.events, [])
+        self.assertEqual([item.segment_ids for item in result.needs_review], [[1]])
+        self.assertEqual(result.tasks[0].due_at.isoformat(), "2026-09-20T14:00:00+09:00")
+        self.assertNotIn("\n\n예시\n", self.chat.call_args.kwargs["messages"][0]["content"])
 
     def test_finished_model_response_at_whole_analysis_deadline_is_discarded(self):
         self.chat.return_value = response([1])

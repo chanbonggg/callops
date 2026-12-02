@@ -5,15 +5,25 @@ import re
 from zoneinfo import ZoneInfo
 
 
-CALENDAR_DATE = r"(?:(?P<year>[0-9]{4})년\s*)?(?P<month>[0-9]{1,2})월\s*(?P<day>[0-9]{1,2})일"
+SINO_DIGITS = "일이삼사오육칠팔구"
+SINO_SHORT = rf"(?:[{SINO_DIGITS}]?\s*십\s*[{SINO_DIGITS}]?|[{SINO_DIGITS}])"
+SINO_YEAR = rf"[{SINO_DIGITS}]\s*천\s*(?:[{SINO_DIGITS}]\s*백\s*)?(?:[{SINO_DIGITS}]?\s*십\s*)?[{SINO_DIGITS}]?"
+CALENDAR_DATE = (
+    rf"(?:(?P<year>[0-9]{{4}}|{SINO_YEAR})\s*년\s*)?"
+    rf"(?P<month>[0-9]{{1,2}}|{SINO_SHORT})\s*월\s*(?P<day>[0-9]{{1,2}}|{SINO_SHORT})\s*일"
+)
 DATE_PHRASES = re.compile(
     rf"{CALENDAR_DATE}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}|(?<![0-9])(?P<short_day>[0-9]{{1,2}}일)"
     r"|(?:이번|다음|지난)\s*(?:주|달)(?:\s*[월화수목금토일]요일)?(?:쯤)?"
     r"|(?:어제|오늘|내일|모레|글피)(?:쯤)?|[월화수목금토일]요일"
 )
-CLOCK = r"(?:(?:오전|오후|아침|새벽|저녁|밤)\s*)?[0-9]{1,2}(?::[0-9]{2}|시\s*(?:반|[0-9]{1,2}분)?)"
+KOREAN_HOURS = dict(zip("한 두 세 네 다섯 여섯 일곱 여덟 아홉 열 열한 열두".split(), range(1, 13)))
+HOUR = rf"(?:[0-9]{{1,2}}|{'|'.join(KOREAN_HOURS)})"
+PERIOD = r"오전|오후|아침|새벽|저녁|밤"
+MINUTES = r"반|[0-9]{1,2}분"
+CLOCK = rf"(?:(?:{PERIOD})\s*)?(?:[0-9]{{1,2}}:[0-9]{{2}}|{HOUR}\s*시\s*(?:{MINUTES})?)"
 CLOCK_PARTS = re.compile(
-    r"(?:(오전|오후|아침|새벽|저녁|밤)\s*)?([0-9]{1,2})(?::([0-9]{2})|시\s*(반|[0-9]{1,2}분)?)"
+    rf"(?:({PERIOD})\s*)?(?:([0-9]{{1,2}}):([0-9]{{2}})|({HOUR})\s*시\s*({MINUTES})?)"
 )
 CLOCK_RANGE = re.compile(
     rf"({CLOCK})\s*(?:부터|[~～\-–])\s*"
@@ -26,6 +36,8 @@ DAY_REPLACEMENT = re.compile(
 )
 RELATIVE_DAYS = {"어제": -1, "오늘": 0, "내일": 1, "모레": 2}
 WEEKDAYS = "월화수목금토일"
+WEEKDAY = rf"[{WEEKDAYS}]요일"
+EXPLICIT_DATE = re.compile(rf"{CALENDAR_DATE}(?:\s*(?P<weekday>[{WEEKDAYS}])요일)?")
 UNSUPPORTED = re.compile(r"종일|매일|매주|매월|매년|격주|반복")
 
 
@@ -36,6 +48,33 @@ def date_choices(segments):
     return []
 
 
+def calendar_number(raw):
+    if raw.isascii():
+        return int(raw)
+    total, digit = 0, 0
+    for character in "".join(raw.split()):
+        if character in SINO_DIGITS:
+            digit = SINO_DIGITS.index(character) + 1
+        else:
+            total += (digit or 1) * {"십": 10, "백": 100, "천": 1000}[character]
+            digit = 0
+    return total + digit
+
+
+def literal_calendar_date(raw, local_date, evidence):
+    """Recover an equivalent explicit date from the item's own citations."""
+    if not EXPLICIT_DATE.fullmatch(raw):
+        return None
+    day = resolve_date(raw, local_date, ())
+    if day is None:
+        return None
+    matches = {
+        match[0] for text in evidence for match in EXPLICIT_DATE.finditer(text)
+        if resolve_date(match[0], local_date, ()) == day
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def resolve_date(raw, local_date, evidence):
     if not raw:
         return None
@@ -44,20 +83,31 @@ def resolve_date(raw, local_date, evidence):
             return date.fromisoformat(raw)
         if raw in RELATIVE_DAYS:
             return local_date + timedelta(days=RELATIVE_DAYS[raw]) if local_date else None
+        if re.fullmatch(WEEKDAY, raw):
+            dates = {
+                resolve_date(match[0], local_date, ())
+                for text in evidence for match in EXPLICIT_DATE.finditer(text)
+                if match["weekday"] == raw[0]
+            }
+            return next(iter(dates)) if len(dates) == 1 else None
         match = re.fullmatch(r"(이번|다음)\s*주\s*([월화수목금토일])요일", raw)
         if match and local_date:
             week = 7 if match[1] == "다음" else 0
             return local_date + timedelta(days=week + WEEKDAYS.index(match[2]) - local_date.weekday())
-        match = re.fullmatch(CALENDAR_DATE, raw)
+        match = EXPLICIT_DATE.fullmatch(raw)
         if match:
-            year = int(match["year"]) if match["year"] else None
+            year = calendar_number(match["year"]) if match["year"] else None
             if year is None and local_date:
                 year = local_date.year
-            return date(year, int(match["month"]), int(match["day"])) if year else None
+            if year is None:
+                return None
+            day = date(year, calendar_number(match["month"]), calendar_number(match["day"]))
+            weekday = match["weekday"]
+            return day if weekday is None or day.weekday() == WEEKDAYS.index(weekday) else None
         match = re.fullmatch(r"([0-9]{1,2})일", raw)
         if match:
             months = {
-                (int(d["year"]), int(d["month"]))
+                (calendar_number(d["year"]), calendar_number(d["month"]))
                 for text in evidence for d in re.finditer(CALENDAR_DATE, text) if d["year"]
             }
             if len(months) == 1:
@@ -72,8 +122,9 @@ def resolve_time(raw, period=None):
     match = CLOCK_PARTS.fullmatch(raw.strip())
     if match is None:
         return None, None
-    marker, hour, digits, minutes = match.groups()
-    hour = int(hour)
+    marker, digital_hour, digits, spoken_hour, minutes = match.groups()
+    hour_text = digital_hour or spoken_hour
+    hour = KOREAN_HOURS[hour_text] if hour_text in KOREAN_HOURS else int(hour_text)
     minute = int(digits) if digits else 30 if minutes == "반" else int(minutes[:-1]) if minutes else 0
     if marker:
         period = "am" if marker in {"오전", "아침", "새벽"} else "pm"
@@ -133,6 +184,11 @@ def event_times(event, zone, local_date, evidence):
     if not raw or any(UNSUPPORTED.search(text) for text in evidence):
         return None, None
     start_day = resolve_date(event.date_text, local_date, evidence)
+    weekday_clock = re.fullmatch(rf"({WEEKDAY})\s+(.+)", raw)
+    if weekday_clock:
+        if not start_day or start_day.weekday() != WEEKDAYS.index(weekday_clock[1][0]):
+            return None, None
+        raw = weekday_clock[2]
     match = CLOCK_RANGE.fullmatch(raw)
     if not match:
         start, _ = resolve_time(raw)

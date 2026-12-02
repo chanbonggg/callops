@@ -1,5 +1,6 @@
 """Extract and reconcile review candidates from speaker-labelled transcript segments."""
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import cache
 import hashlib
@@ -12,13 +13,15 @@ import httpx
 from ollama import Client, ResponseError
 from pydantic import ValidationError
 
-from app.analysis_time import DATE_PHRASES, call_clock, date_choices, event_times, revised_event, task_deadline
+from app.analysis_time import (
+    DATE_PHRASES, call_clock, date_choices, event_times, literal_calendar_date, revised_event, task_deadline,
+)
 from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Task, Transcript
 
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v8"
+PROMPT_VERSION = "analysis-v9"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 ANALYSIS_TIMEOUT = 30 * 60
@@ -28,6 +31,11 @@ TEMPLATE_TOKENS = 256
 PROMPT_BUDGET = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - TEMPLATE_TOKENS
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 ORDINAL = re.compile(r"(?:첫|두|세|네|[0-9]+)\s*번째")
+DELIVERABLE = re.compile(r"자료|문서|초안|파일|링크|화면|캡[처쳐]")
+DELIVERY_ACTION = re.compile(r"작성|제작|촬영|완성|제출|전달|공유|보내기")
+APPOINTMENT = re.compile(r"회의|미팅|상담|면담|리허설|방문|행사|워크숍|세미나|시연|점검")
+ADJUSTED_DEADLINE = re.compile(r"당겨|늦춰|미뤄")
+HANDOFF = re.compile(r" 및 (?:제출|전달|공유|보내기)$")
 EVENT_VALUE_FIELDS = ("date_text", "time_text")
 TEMPORAL_REVIEW_LABELS = {
     "date_text": "일정 날짜",
@@ -46,6 +54,12 @@ def load_system_prompt():
     return (PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
 
 
+@cache
+def load_merge_prompt():
+    filename = PROMPT_VERSION.replace("-", "_") + "_merge.txt"
+    return (PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+
+
 def analysis_settings():
     schema = Extraction.model_json_schema()
     prompt = load_system_prompt()
@@ -53,9 +67,10 @@ def analysis_settings():
         "model": MODEL_NAME,
         "prompt_version": PROMPT_VERSION,
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "merge_prompt_sha256": hashlib.sha256(load_merge_prompt().encode()).hexdigest(),
         "schema_version": CallAnalysis.model_fields["schema_version"].default,
         "schema_sha256": hashlib.sha256(compact_json(schema).encode()).hexdigest(),
-        "date_grammar": "literal_choices_for_abbreviated_days",
+        "date_grammar": "literal_korean_calendar_and_clock",
         "options": OPTIONS.copy(),
         "think": THINK,
         "prompt_byte_budget": PROMPT_BUDGET,
@@ -234,6 +249,12 @@ def unmatched_fields(item, fields, segments):
             yield field, tuple(item.segment_ids)
 
 
+def literal_spacing(value, texts):
+    pattern = re.compile(r"\s*".join(re.escape(character) for character in value if not character.isspace()))
+    matches = {match[0] for text in texts for match in pattern.finditer(text)}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def grounded_event(event, segments):
     return not any(unmatched_fields(event, EVENT_VALUE_FIELDS, segments))
 
@@ -278,7 +299,18 @@ def ungrounded_fields(extraction, segments):
             yield from unmatched_fields(item, fields, segments)
 
 
-def review_unmatched_times(extraction, segments):
+def prior_task_deadline(task, previous, texts):
+    matches = {
+        candidate.deadline_text for part in previous for candidate in part.tasks
+        if candidate.status == "confirmed" and candidate.title == task.title
+        and candidate.assignee_segment_id == task.assignee_segment_id
+        and set(candidate.segment_ids) == set(task.segment_ids)
+        and candidate.deadline_text and any(candidate.deadline_text in text for text in texts)
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def review_unmatched_times(extraction, segments, local_date=None, previous=()):
     """Keep an unresolved proposal and its own citations without its unsupported values."""
     updates = {}
     reviews = []
@@ -288,6 +320,19 @@ def review_unmatched_times(extraction, segments):
             # Resolving a cancellation requires keeping the strict association checks.
             missing = ([] if item.status == "cancelled"
                        else [field for field, _ in unmatched_fields(item, fields, segments)])
+            for field in missing[:]:
+                value = getattr(item, field)
+                texts = evidence_texts(item, segments)
+                literal = None
+                if field == "deadline_text":
+                    literal = literal_spacing(value, texts)
+                    if literal is None and item.status == "confirmed":
+                        literal = prior_task_deadline(item, previous, texts)
+                elif field == "date_text":
+                    literal = literal_calendar_date(value, local_date, texts)
+                if literal is not None:
+                    item = item.model_copy(update={field: literal})
+                    missing.remove(field)
             if missing:
                 label = "·".join(TEMPORAL_REVIEW_LABELS[field] for field in missing)
                 reviews.append(ReviewItem(
@@ -298,7 +343,7 @@ def review_unmatched_times(extraction, segments):
             items.append(item)
         updates[group] = items
     if not reviews:
-        return extraction
+        return extraction.model_copy(update=updates)
 
     # The draft summary can repeat the same unsupported values. Show cited
     # excerpts instead of carrying its assertions into the recovered result.
@@ -327,6 +372,38 @@ def merge_duplicates(items):
     return merged
 
 
+def reconcile_task_handoffs(items, segments):
+    """Collapse a split hand-off when the adjacent evidence explicitly revises its deadline."""
+    tasks = merge_duplicates(items)
+    replacements = {}
+    for earlier_index, earlier in enumerate(tasks):
+        if earlier.status != "uncertain" or earlier.deadline_text or earlier.assignee_segment_id is None:
+            continue
+        speaker = segments[earlier.assignee_segment_id].speaker
+        if speaker is None:
+            continue
+        matches = [
+            index for index, later in enumerate(tasks)
+            if later.status == "confirmed" and later.deadline_text and later.assignee_segment_id is not None
+            and segments[later.assignee_segment_id].speaker == speaker
+            and HANDOFF.sub("", later.title) == earlier.title != later.title
+            and max(earlier.segment_ids) + 1 == min(later.segment_ids)
+            and len(earlier.segment_ids) + len(later.segment_ids) <= 10
+            and any(ADJUSTED_DEADLINE.search(text) for text in evidence_texts(later, segments))
+        ]
+        if len(matches) == 1:
+            replacements[earlier_index] = matches[0]
+    counts = Counter(replacements.values())
+    replacements = {earlier: later for earlier, later in replacements.items() if counts[later] == 1}
+    for earlier_index, later_index in replacements.items():
+        earlier, later = tasks[earlier_index], tasks[later_index]
+        tasks[later_index] = later.model_copy(update={
+            "segment_ids": sorted(set(earlier.segment_ids) | set(later.segment_ids)),
+            "assignee_segment_id": earlier.assignee_segment_id,
+        })
+    return [task for index, task in enumerate(tasks) if index not in replacements]
+
+
 def merge_preserves_evidence(extractions, final):
     # An unresolved event or task can move to human review. Verbatim contract
     # observations must survive as observations, including conflicting values.
@@ -350,6 +427,21 @@ def retain_chunk_reviews(extractions, final):
         for review in extraction.needs_review:
             if not any(set(review.segment_ids).issubset(item.segment_ids) for item in reviews):
                 reviews.append(review)
+    return final.model_copy(update={"needs_review": reviews})
+
+
+def review_uncovered_candidates(extractions, final):
+    reviews = list(final.needs_review)
+    for part in extractions:
+        for label, source, target in (
+            ("일정", part.events, final.events), ("할 일", part.tasks, final.tasks),
+        ):
+            for item in source:
+                if not any(set(item.segment_ids).issubset(candidate.segment_ids) for candidate in target + reviews):
+                    reviews.append(ReviewItem(
+                        reason=f"구간 추출의 {label} 변경 또는 합의 여부 확인",
+                        segment_ids=item.segment_ids,
+                    ))
     return final.model_copy(update={"needs_review": reviews})
 
 
@@ -417,7 +509,9 @@ def review_unmerged_parts(parts):
 def reconcile_extractions(extractions, transcript, prompt, extract, requests):
     positions = {segment.segment_id: index for index, segment in enumerate(transcript.segments)}
     segments = {segment.segment_id: segment for segment in transcript.segments}
-    rules = prompt.partition("\n\n예시\n")[0]
+    rules = load_merge_prompt()
+    _, separator, examples = prompt.partition("\n\n예시\n")
+    full_prompt = rules + separator + examples
 
     def try_merge(parts, *, partitioned=False):
         evidence = merge_evidence(parts, segments, positions)
@@ -425,12 +519,12 @@ def reconcile_extractions(extractions, transcript, prompt, extract, requests):
         size = byte_size(content)
         # Fit more original evidence by dropping examples before splitting
         # the comparison. The extraction rules and response schema still apply.
-        system = prompt if byte_size(prompt) + size <= PROMPT_BUDGET else rules
+        system = full_prompt if byte_size(full_prompt) + size <= PROMPT_BUDGET else rules
         if byte_size(system) + size > PROMPT_BUDGET:
             return None
-        limited_comparison = partitioned or system != prompt
+        limited_comparison = partitioned or system != full_prompt
         try:
-            joined = extract("merge", system, content, evidence)
+            joined = extract("merge", system, content, evidence, previous=parts)
         except AnalysisFailure as error:
             if error.code == "INCOMPLETE_RESPONSE" and requests[-1].done_reason == "length":
                 return None
@@ -440,6 +534,10 @@ def reconcile_extractions(extractions, transcript, prompt, extract, requests):
                 return None
             raise
         joined = retain_chunk_reviews(parts, joined)
+        if limited_comparison and not partitioned and (joined.events or joined.tasks):
+            # The complete cited comparison ran without examples. Preserve
+            # uncovered intermediate proposals for review instead of restoring them.
+            joined = review_uncovered_candidates(parts, joined)
         if not merge_preserves_evidence(parts, joined):
             if limited_comparison:
                 return None
@@ -480,6 +578,10 @@ def normalize(extraction, transcript):
     summary = extraction.summary
     unique_events = merge_duplicates(extraction.events)
     for event in unique_events:
+        if (event.status != "cancelled" and DELIVERABLE.search(event.title)
+                and DELIVERY_ACTION.search(event.title) and not APPOINTMENT.search(event.title)):
+            reviews.append(ReviewItem(reason="산출물 작업 또는 전달 기한의 분류 확인", segment_ids=event.segment_ids))
+            continue
         evidence = evidence_texts(event, segments)
         if len(unique_events) == 1 and event.status != "uncertain":
             event, changed = revised_event(event, local_date, evidence)
@@ -492,7 +594,7 @@ def normalize(extraction, transcript):
         if event.status != "cancelled" and (event.status != "confirmed" or end_at is None):
             reviews.append(ReviewItem(reason="일정의 합의 여부 또는 시작·종료 시각 확인", segment_ids=event.segment_ids))
         events.append(Event(**event.model_dump(), start_at=start_at, end_at=end_at))
-    for task in merge_duplicates(extraction.tasks):
+    for task in reconcile_task_handoffs(extraction.tasks, segments):
         owner_id = task.assignee_segment_id
         assignee = segments[owner_id].speaker if owner_id is not None else None
         due_at = task_deadline(task.deadline_text, zone, local_date, evidence_texts(task, segments))
@@ -512,8 +614,9 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
     deadline = time.monotonic() + ANALYSIS_TIMEOUT
     prompt = load_system_prompt()
     chunks = plan_chunks(transcript.segments, prompt, chunk_segments)
+    _, local_date = call_clock(transcript)
     requests = []
-    def extract(stage, system, content, segments):
+    def extract(stage, system, content, segments, *, previous=()):
         scope = {segment.segment_id: segment for segment in segments}
         size = byte_size(system) + byte_size(content)
         if size > PROMPT_BUDGET:
@@ -559,7 +662,7 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
             raise AnalysisFailure("INVALID_EVIDENCE", stage, scope, requests)
         result = resolve_cancellation(result, scope)
         result = separate_ordinal_evidence(result, scope)
-        result = review_unmatched_times(result, scope)
+        result = review_unmatched_times(result, scope, local_date, previous)
         mismatches = tuple(ungrounded_fields(result, scope))
         if mismatches:
             raise AnalysisFailure("UNGROUNDED_VALUE", stage, scope, requests, ungrounded_fields=mismatches)
