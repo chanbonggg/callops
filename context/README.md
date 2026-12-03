@@ -9,7 +9,7 @@
 | 녹음 수집·분류, 전사·원음 조회 | [통화 모듈](../src/callops/calls/AGENTS.md) | [수집·분류 실행](../docs/p2-p3-server.md#수집분류) · [파일과 보관 상태](database.md#파일과-보관-상태) · [갤럭시 SFTP 연결](../docs/home-server-deployment.md#갤럭시에서-홈서버로-직접-받기) |
 | 분류·검토 알림, 공용 n8n | [알림 API](../src/callops/notifications.py) · [C4 연동 계약](../docs/01-project.md#c4--공용-n8n에-callops-알림-연결) | [공용 n8n 운영](../docs/03-server.md) |
 | 전사 검색, 통화 질문 | [검색 모듈](../src/callops/search/AGENTS.md) | [pgvector와 질문 워커](../docs/p2-p3-server.md#pgvector와-질문-워커) |
-| 일정 후보, 직접 입력 일정, Calendar 동기화 | [일정 모듈](../src/callops/schedule/AGENTS.md) | [연결 일정 동기화 API](../docs/p2-p3-server.md#연결-일정-양방향-동기화-api) |
+| 일정 후보, 직접 입력 일정, Calendar 동기화 | [일정 모듈](../src/callops/schedule/AGENTS.md) | [연결 일정 동기화 API](../docs/p2-p3-server.md#연결-일정-양방향-동기화-api) · [Google Calendar 연동 계획](../docs/google-calendar-plan.md) |
 | 할 일 목록·편집, 통화에서 나온 할 일 후보 | [할 일 화면·API](../src/callops/tasks.py) · [후보 구현](../src/callops/task_candidates.py) | [후보 검토 계약](../docs/p2-p3-server.md#통화에서-나온-할-일-후보-검토) |
 | 작업 큐, 임대, 결과 재시도 | [처리 모듈](../src/callops/processing/AGENTS.md) | [워커 HTTP 계약](api-rules.md#워커) · [RAG 서버·워커 연동 계약](../docs/rag-worker-contract.md) |
 | 데스크톱 워커, GPU, 모델 | [AI 워커 지침](../ai-worker/AGENTS.md) | [워커 실행](../ai-worker/README.md) · [데스크톱 계획](../docs/02-desktop.md) |

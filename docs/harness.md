@@ -62,7 +62,7 @@ python scripts/check.py --phase P3
 | `test_notifications.py` | 분류·검토 알림, 동시 claim·재시도·재알림, 인증·GET/HEAD·만료 |
 | `test_retention.py` | 30일·90일 만료와 부분 청소 |
 
-가짜 워커는 P3의 **실제 API**를 호출하고 합성 결과만 반환한다. Starlette ASGI 테스트 클라이언트와 실제 PostgreSQL로 인증·상태·파일 경로를 실행하며 대체 상태 머신을 만들지 않는다. Calendar는 PostgreSQL에 저장하는 모의 제공자(`schedule/calendar.py`)로만 검증한다. Google 실연동은 별도다. CallOps 알림의 제품 테스트는 전용 인증, PostgreSQL 상태 및 실제 API를 실행하며 n8n·ntfy 실연동은 격리한 환경에서 합성 데이터로 확인한다. 만료 검증은 주입한 시계를 사용한다.
+가짜 워커는 P3의 **실제 API**를 호출하고 합성 결과만 반환한다. Starlette ASGI 테스트 클라이언트와 실제 PostgreSQL로 인증·상태·파일 경로를 실행하며 대체 상태 머신을 만들지 않는다. Calendar는 PostgreSQL에 저장하는 모의 제공자(`schedule/calendar.py`)로만 검증한다. Google 실연동은 별도다. Google 클라이언트는 주입 가능하게 두고 기본 테스트는 가짜 클라이언트만 사용한다. [Google Calendar 연동 계획](google-calendar-plan.md#8-테스트) CallOps 알림의 제품 테스트는 전용 인증, PostgreSQL 상태 및 실제 API를 실행하며 n8n·ntfy 실연동은 격리한 환경에서 합성 데이터로 확인한다. 만료 검증은 주입한 시계를 사용한다.
 
 시험용 DB는 별도 이름·계정으로 구성하고 테스트 설정을 명시적으로 지정한다. 일반 `DATABASE_URL`이나 운영 `.env`를 자동 로드하지 않는다. DB가 없으면 단계 검사는 실패해야 한다. 데이터 초기화 코드는 테스트 대상 확인 없이 DROP/TRUNCATE하지 않는다.
 
