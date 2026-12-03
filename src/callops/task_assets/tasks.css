@@ -292,6 +292,19 @@ html { scroll-padding-bottom: 76px; }
 .date-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .date-range input[type="date"] { padding-inline: 8px; font-size: 14px; }
 .search-modes > a { min-width: 0; text-align: center; }
+.question-status { display: flex; align-items: center; gap: 8px; }
+.question-spinner {
+  flex: 0 0 16px;
+  height: 16px;
+  border: 2px solid var(--line);
+  border-top-color: var(--brand);
+  border-radius: 50%;
+  animation: question-spin 0.8s linear infinite;
+}
+@keyframes question-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .question-spinner { animation: none; }
+}
 .audio-start { min-height: 30px; gap: 8px; padding: 0 4px; background: transparent; font-weight: 500; }
 .call-detail audio { width: 100%; }
 .call-links { display: flex; flex-wrap: wrap; gap: 8px; }

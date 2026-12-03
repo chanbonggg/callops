@@ -157,7 +157,9 @@ class RagTests(RealResultCase):
         first = self.transcript('가상 거래처 A', '2029-12-31T22:00', '방문을 합의했어요')
         second = self.transcript('가상 거래처 A', '2029-12-31T23:00', '자료를 보낼게요')
         url = self.submit(counterparty='가상 거래처 A', to_date='2029-12-31')
-        self.assertIn('검색할 전사를 준비하고 있어요', self.http('GET', url).text)
+        page = self.http('GET', url).text
+        self.assertIn('검색할 전사를 준비하고 있어요', page)
+        self.assertIn('class="question-spinner"', page)
         self.assertIsNone(self.api('claim').json())
         self.assertIsNone(self.api('claim', worker='two', json={'rag_contract_version': 1}).json())
         for unsupported in ({'rag_contract_version': 2}, {}):
@@ -190,6 +192,7 @@ class RagTests(RealResultCase):
 
         page = self.http('GET', url).text
         self.assertIn('가상 약속과 자료 &lt;script&gt;예시&lt;/script&gt;', page)
+        self.assertNotIn('class="question-spinner"', page)
         for recording, artifact in (first, second):
             self.assertIn(f'/recordings/{recording}/transcripts/{artifact}#segment-1', page)
             audio = f'/recordings/{recording}/transcripts/{artifact}/audio/1'

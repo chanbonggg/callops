@@ -2,8 +2,13 @@ const form = document.querySelector('form[action="/questions"]');
 let edited = false;
 form.addEventListener('input', () => { edited = true; });
 
-window.setTimeout(() => {
-    if (!edited && !form.matches(':focus-within')) {
-        window.location.reload();
+function refreshStatus() {
+    if (edited) return;
+    if (form.matches(':focus-within')) {
+        window.setTimeout(refreshStatus, 3000);
+        return;
     }
-}, 3000);
+    window.location.reload();
+}
+
+window.setTimeout(refreshStatus, 3000);
