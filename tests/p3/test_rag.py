@@ -160,6 +160,7 @@ class RagTests(RealResultCase):
         page = self.http('GET', url).text
         self.assertIn('검색할 전사를 준비하고 있어요', page)
         self.assertIn('class="question-spinner"', page)
+        self.assertIn('data-question-state="rag_indexing" data-question-pending', page)
         self.assertIsNone(self.api('claim').json())
         self.assertIsNone(self.api('claim', worker='two', json={'rag_contract_version': 1}).json())
         for unsupported in ({'rag_contract_version': 2}, {}):
@@ -193,6 +194,8 @@ class RagTests(RealResultCase):
         page = self.http('GET', url).text
         self.assertIn('가상 약속과 자료 &lt;script&gt;예시&lt;/script&gt;', page)
         self.assertNotIn('class="question-spinner"', page)
+        self.assertIn('data-question-state="rag_answer"', page)
+        self.assertNotIn('data-question-pending', page)
         for recording, artifact in (first, second):
             self.assertIn(f'/recordings/{recording}/transcripts/{artifact}#segment-1', page)
             audio = f'/recordings/{recording}/transcripts/{artifact}/audio/1'

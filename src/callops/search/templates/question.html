@@ -31,7 +31,8 @@
 {% if limited %}<p class="notice">일부 최근 통화만 확인했습니다.</p>{% endif %}
 {% if unavailable %}<p class="notice">일부 전사를 확인할 수 없습니다.</p>{% endif %}
 {% if state %}
-<section class="card" aria-labelledby="question-result">
+<section id="question-result-panel" class="card" aria-labelledby="question-result"
+         data-question-state="{{ state }}"{% if pending %} data-question-pending{% endif %}>
   {% if pending %}
   <h2 id="question-result" class="question-status">
     {% if state != 'rag_waiting' %}<span class="question-spinner" aria-hidden="true"></span>{% endif %}
