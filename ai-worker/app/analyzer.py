@@ -14,14 +14,15 @@ from ollama import Client, ResponseError
 from pydantic import ValidationError
 
 from app.analysis_time import (
-    DATE_PHRASES, call_clock, date_choices, event_times, literal_calendar_date, revised_event, task_deadline,
+    DATE_PHRASES, call_clock, date_choices, earlier_deadline_anchor, event_times, literal_calendar_date,
+    revised_event, task_deadline,
 )
 from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Task, Transcript
 
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v9"
+PROMPT_VERSION = "analysis-v10"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 ANALYSIS_TIMEOUT = 30 * 60
@@ -211,6 +212,52 @@ def valid_evidence_ids(extraction, segments):
             return False
     return all(task.assignee_segment_id is None or task.assignee_segment_id in task.segment_ids
                for task in extraction.tasks)
+
+
+def cite_adjacent_task_acceptances(extraction, segments, local_date):
+    tasks = []
+    for task in extraction.tasks:
+        owner_id = task.assignee_segment_id
+        if task.status == "confirmed" and owner_id in segments and owner_id not in task.segment_ids:
+            request = segments.get(owner_id - 1)
+            acceptance = segments[owner_id]
+            if (request and request.segment_id in task.segment_ids and len(task.segment_ids) < 10
+                    and request.speaker and acceptance.speaker and request.speaker != acceptance.speaker
+                    and re.search(r"주세요|부탁합니다", request.text)
+                    and re.match(r"(?:네[, .]+)?(?:제가|내가)\s", acceptance.text)
+                    and re.search(r"게요\b|겠습니다", acceptance.text)):
+                task = task.model_copy(update={"segment_ids": sorted([*task.segment_ids, owner_id])})
+            else:
+                task = cite_task_deadline_correction(task, segments, local_date)
+        tasks.append(task)
+    return extraction.model_copy(update={"tasks": tasks})
+
+
+def cite_task_deadline_correction(task, segments, local_date):
+    correction = segments[task.assignee_segment_id]
+    offer = segments.get(correction.segment_id - 1)
+    acceptance = segments.get(correction.segment_id + 1)
+    if (offer and acceptance and acceptance.segment_id in task.segment_ids
+            and offer.speaker and offer.speaker == acceptance.speaker != correction.speaker
+            and task.deadline_text and task.deadline_text in correction.text
+            and ADJUSTED_DEADLINE.search(correction.text)
+            and re.search(r"^(?:네[, .]+)?[^.!?]*면 돼", acceptance.text)
+            and re.search(r"(?:제가|내가)\s[^.!?]*(?:보낼까|드릴까|전달할까)", offer.text)
+            and set(DELIVERABLE.findall(task.title)).intersection(DELIVERABLE.findall(offer.text))):
+        ids = sorted(set(task.segment_ids) | {offer.segment_id, correction.segment_id})
+        if len(ids) < 10:
+            deliverables = set(DELIVERABLE.findall(task.title))
+            earlier = [
+                segment for segment in segments.values()
+                if segment.segment_id < offer.segment_id
+                and len(deliverables.intersection(DELIVERABLE.findall(segment.text))) >= 2
+            ]
+            anchor = earlier_deadline_anchor(task.deadline_text, offer.text, correction.text, earlier, local_date)
+            if anchor is not None:
+                ids = sorted(set(ids) | {anchor})
+        if len(ids) <= 10:
+            return task.model_copy(update={"segment_ids": ids, "assignee_segment_id": acceptance.segment_id})
+    return task.model_copy(update={"assignee_segment_id": None})
 
 
 def resolve_cancellation(extraction, segments):
@@ -595,6 +642,18 @@ def normalize(extraction, transcript):
             reviews.append(ReviewItem(reason="일정의 합의 여부 또는 시작·종료 시각 확인", segment_ids=event.segment_ids))
         events.append(Event(**event.model_dump(), start_at=start_at, end_at=end_at))
     for task in reconcile_task_handoffs(extraction.tasks, segments):
+        if any(
+            event.status == "confirmed" and event.end_at is not None and event.time_text
+            and task.deadline_text and task.deadline_text.endswith(event.time_text)
+            and set(task.segment_ids).issubset(event.segment_ids)
+            and any(
+                re.search(r"그때|그 시간에|회의에서|리허설에서", text)
+                and not re.search(r"(?:제가|내가)\s[^.!?]*(?:겠습니다|할게|보낼게|드릴게)", text)
+                for text in evidence_texts(task, segments)
+            )
+            for event in events
+        ):
+            continue
         owner_id = task.assignee_segment_id
         assignee = segments[owner_id].speaker if owner_id is not None else None
         due_at = task_deadline(task.deadline_text, zone, local_date, evidence_texts(task, segments))
@@ -658,6 +717,7 @@ def analyze_transcript(transcript: Transcript, *, port=11434, chunk_segments=Non
             result = Extraction.model_validate_json(response.message.content)
         except ValidationError:
             raise AnalysisFailure("INVALID_JSON", stage, scope, requests) from None
+        result = cite_adjacent_task_acceptances(result, scope, local_date)
         if not valid_evidence_ids(result, scope):
             raise AnalysisFailure("INVALID_EVIDENCE", stage, scope, requests)
         result = resolve_cancellation(result, scope)

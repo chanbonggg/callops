@@ -183,7 +183,10 @@ def event_times(event, zone, local_date, evidence):
     raw = event.time_text
     if not raw or any(UNSUPPORTED.search(text) for text in evidence):
         return None, None
-    start_day = resolve_date(event.date_text, local_date, evidence)
+    date_text = event.date_text
+    if date_text and date_text.endswith(" " + raw):
+        date_text = date_text.removesuffix(raw).rstrip()
+    start_day = resolve_date(date_text, local_date, evidence)
     weekday_clock = re.fullmatch(rf"({WEEKDAY})\s+(.+)", raw)
     if weekday_clock:
         if not start_day or start_day.weekday() != WEEKDAYS.index(weekday_clock[1][0]):
@@ -216,6 +219,32 @@ def task_deadline(raw, zone, local_date, evidence):
         return None
     clock, _ = resolve_time(match[2])
     return local_datetime(resolve_date(match[1], local_date, evidence), clock, zone)
+
+
+def earlier_deadline_anchor(raw, offer, correction, earlier, local_date):
+    """Find the dated mention of an explicitly shifted one-hour deadline."""
+    if not raw or not re.search(r"한\s*시간(?:만)?\s*당겨", correction):
+        return None
+    selected = re.fullmatch(rf"({WEEKDAY})\s+({CLOCK})\s*(?:까지)?", raw)
+    if selected is None:
+        return None
+    clock, period = resolve_time(selected[2])
+    if clock is None or clock.hour == 23:
+        return None
+    previous_clock = clock.replace(hour=clock.hour + 1)
+    weekday = selected[1]
+    old = re.search(rf"{weekday}\s+({CLOCK})", offer)
+    if old is None or resolve_time(old[1], period)[0] != previous_clock:
+        return None
+    anchors = []
+    for segment in earlier:
+        for match in EXPLICIT_DATE.finditer(segment.text):
+            if match["weekday"] != weekday[0] or not resolve_date(match[0], local_date, ()):
+                continue
+            time_after = re.match(rf"[\s?,.]*({CLOCK})", segment.text[match.end():])
+            if time_after and resolve_time(time_after[1])[0] == previous_clock:
+                anchors.append(segment.segment_id)
+    return anchors[0] if len(anchors) == 1 else None
 
 
 def call_clock(transcript):

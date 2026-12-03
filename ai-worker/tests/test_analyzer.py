@@ -53,6 +53,54 @@ AGREEMENT = ("B", "네, 그 시간으로 합의합니다.")
 
 
 class AnalyzerTests(unittest.TestCase):
+    def test_adjacent_acceptance_is_cited_for_the_responsible_speaker(self):
+        self.chat.return_value = response([1, 2], tasks=[{
+            "title": "통계 전달", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
+            "assignee_segment_id": 2, "segment_ids": [1],
+        }])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", "내일 오후 2시까지 통계를 보내 주세요."),
+            ("B", "네, 제가 보내겠습니다."),
+        )).result
+        actual, = result.tasks
+        self.assertEqual((actual.assignee, actual.segment_ids), ("B", [1, 2]))
+
+    def test_literal_date_with_repeated_clock_range_keeps_both_times(self):
+        clock = "오후 세 시부터 세 시 반까지"
+        date = "2026년 9월 22일 화요일"
+        self.chat.return_value = response([1], events=[event([1], date=f"{date} {clock}", time=clock)])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", f"{date} {clock} 회의를 진행합니다."),
+        )).result
+        actual, = result.events
+        self.assertEqual(actual.start_at.isoformat(), "2026-09-22T15:00:00+09:00")
+        self.assertEqual(actual.end_at.isoformat(), "2026-09-22T15:30:00+09:00")
+
+    def test_deadline_correction_cites_dated_offer_and_responsible_acceptance(self):
+        turns = (
+            ("A", "9월 22일 화요일? 오후 네 시에 문서 초안 받기로 했죠."),
+            ("B", "그러면 제가 화요일 네 시까지 문서 초안을 보낼까요?"),
+            ("A", "한 시간만 당겨서 화요일 오후 세 시 가능해요?"),
+            ("B", "세 시면 돼요. 문서 초안을 보내겠습니다."),
+        )
+        task = {"title": "문서 초안 전달", "status": "confirmed", "deadline_text": "화요일 오후 세 시",
+                "assignee_segment_id": 3, "segment_ids": [4]}
+        self.chat.return_value = response([1, 2, 3, 4], tasks=[task])
+        actual, = analyzer.analyze_transcript(transcript(*turns)).result.tasks
+        self.assertEqual((actual.assignee, actual.segment_ids), ("B", [1, 2, 3, 4]))
+        self.assertEqual(actual.due_at.isoformat(), "2026-09-22T15:00:00+09:00")
+
+    def test_steps_during_appointment_are_not_saved_as_a_second_commitment(self):
+        clock = "오후 3시부터 4시까지"
+        date = "2026년 9월 22일"
+        turns = transcript(("A", f"{date} {clock} 회의로 하죠. 그때 결과를 확인해요."))
+        task = {"title": "결과 확인", "status": "confirmed", "deadline_text": f"{date} {clock}",
+                "assignee_segment_id": 1, "segment_ids": [1]}
+        self.chat.return_value = response([1], events=[event([1])], tasks=[task])
+        result = analyzer.analyze_transcript(turns).result
+        self.assertEqual(len(result.events), 1)
+        self.assertEqual(result.tasks, [])
+
     def setUp(self):
         client = patch.object(analyzer, "Client")
         self.client = client.start()
