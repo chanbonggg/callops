@@ -143,6 +143,8 @@ class Service:
                 OR (classification_status IN ('PENDING','DEFERRED') AND expires_at>%s))""")
             values.insert(0, self.clock())
             query += ' WHERE ' + ' AND '.join(clauses)
+        else:
+            query += " WHERE deletion_state <> 'COMPLETE'"
         query += ' ORDER BY received_at DESC, id DESC LIMIT 200'
         with self.transaction() as conn:
             return conn.execute(query, values).fetchall()

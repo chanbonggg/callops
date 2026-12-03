@@ -36,7 +36,7 @@
     {% if visible %}
     <span class="count{% if status == 'PENDING' %} schedule-pending{% endif %}">{{ {'PENDING': '미분류', 'DEFERRED': '보류', 'BUSINESS_APPROVED': '업무'}[status] }}</span>
     {% else %}
-    <span class="count schedule-pending">{{ '삭제 완료' if row.deletion_state == 'COMPLETE' else '조회 불가' }}</span>
+    <span class="count schedule-pending">조회 불가</span>
     {% endif %}
   </div>
   {% if visible %}

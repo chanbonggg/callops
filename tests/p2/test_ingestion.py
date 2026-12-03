@@ -222,10 +222,12 @@ class IngestionTests(ProductCase):
         source.write_bytes(replacement)
         self.service.classify(recording, 'PRIVATE_EXCLUDED')
         self.assertEqual(self.row(recording)['deletion_state'], 'RETRY_WAIT')
+        self.assertEqual([item['id'] for item in self.service.list_recordings()], [recording])
         self.assertEqual(source.read_bytes(), replacement)
         source.unlink()
         self.service.maintain()
         self.assertEqual(self.row(recording)['deletion_state'], 'COMPLETE')
+        self.assertEqual(self.service.list_recordings(), [])
 
     def test_private_cleanup_continues_when_an_inbox_path_is_reused(self):
         from callops.processing.fake_worker import FakeWorker

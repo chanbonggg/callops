@@ -64,7 +64,7 @@ python scripts/manage.py serve --cert ABSOLUTE_CERT_PATH --key ABSOLUTE_PRIVATE_
 
 `/login`은 모바일과 PC에서 공통 CallOps 스타일을 사용한다. HTML을 선호하는 브라우저 요청은 자격 증명 실패 시 `401`, 시도 제한 시 `429`로 로그인 폼을 다시 열고 안내를 표시한다. JSON 응답은 같은 상태 코드와 `LOGIN_FAILED` 또는 `LOGIN_THROTTLED`를 반환한다. 로그인 전에 폼에 필요한 `/task-assets/tasks.css`와 `/task-assets/wave.svg`를 `GET`·`HEAD`로 불러올 수 있다. [승인된 Figma 시안](https://www.figma.com/design/FTB08BRgu0d4mXnIWlg8MP?node-id=66-1090)
 
-목록에는 최근 200건이 표시된다. 브라우저 조작 증거와 Figma 반영 상태는 [화면별 상태](progress-checklist.md#화면별-상태)를 참고한다. 음성 응답은 한 파일을 메모리로 읽으므로 최대 크기 동시 재생의 성능은 검증하지 않았다.
+목록에는 삭제 완료 통화를 제외한 최근 200건이 표시된다. 브라우저 조작 증거와 Figma 반영 상태는 [화면별 상태](progress-checklist.md#화면별-상태)를 참고한다. 음성 응답은 한 파일을 메모리로 읽으므로 최대 크기 동시 재생의 성능은 검증하지 않았다.
 
 원음 응답은 확인된 컨테이너에 맞는 MIME 타입을 반환한다. 통화 상세의 오디오 플레이어는 원음 재생에 실패한 경우 업무 승인된 M4A·AMR을 모노 16kHz PCM WAV로 변환해 재생할 수 있다. 호환 응답은 요청 시 메모리에서 만들며 디스크에 추가 사본을 생성하지 않는다. 변환 중 사적 전환이나 만료가 발생하면 응답을 차단한다.
 
