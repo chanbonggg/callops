@@ -183,7 +183,7 @@ HTTP 호출 동안에는 행 잠금을 쥐지 않는다. 그래서 같은 일정
 - 기본 경로는 **가짜 제공자**와 임시 PostgreSQL이다. 실제 Google에 연결하지 않는다.
 - 가짜 제공자가 재현할 장애: 시간 초과 후 이벤트는 생성됨(응답 유실), 409, 412(etag 불일치), 401/403, 429/5xx, 취소된 이벤트, 페이지가 여러 개인 목록.
 - 시계는 주입하고 실제 sleep을 쓰지 않는다.
-- 기존 [일정](../tests/p3/test_schedule_candidates.py)·[동기화](../tests/p3/test_calendar_sync.py) 테스트가 제공자 리팩터링 뒤에도 그대로 통과해야 한다. 단, 원격 쓰기와 로컬 쓰기를 한 트랜잭션으로 묶는다는 전제에 의존하는 테스트 3개는 [G1](#g1-인터페이스-도입과-구조-변경-사용자에게-보이는-변화-없음)에서 기대값을 바꾼다.
+- 기존 [일정](../tests/p3/test_schedule_candidates.py)·[동기화](../tests/p3/test_calendar_sync.py) 테스트가 제공자 리팩터링 뒤에도 그대로 통과해야 한다. 단, 원격 쓰기와 로컬 쓰기를 한 트랜잭션으로 묶는다는 전제에 의존하는 테스트 2개는 [G1](#g1-인터페이스-도입과-구조-변경-사용자에게-보이는-변화-없음)에서 기대값을 바꾼다.
 - 동시성 검증: 같은 일정의 수정 두 요청을 동시에 보내면 Google 호출이 한 번만 나가고 다른 요청은 `CALENDAR_SYNC_IN_PROGRESS`로 거부됨, 임대가 만료된 표식을 `maintain`이 회수해 대조 후 이어감, 회수된 시도의 늦은 결과는 반영되지 않음, 외부 일정 갱신 요청이 겹쳐도 `list_events` 호출이 1회.
 - 오류 매핑 검증: 한도 초과 403은 `ProviderUnavailable`, 그 밖의 403·401은 `ProviderAuthError`. 삭제된 이벤트 ID로 만들면 409가 오고 서비스는 재생성하지 않음. CallOps 표식이 없는 이벤트에 대한 수정·삭제는 `ProviderNotOwned`로 거부됨.
 - 추가 검증: 사본과 외부 일정 테이블에 허용 필드 외 값이 없음, 외부 일정이 AI 작업·알림·로그에 나타나지 않음, CallOps가 만든 이벤트만 수정·삭제 호출이 나감, 외부 일정은 수정·삭제 호출이 0건.
@@ -270,24 +270,51 @@ F07·C5를 서비스 계정 방식으로 고치고 이 문서를 만들었다. �
   5. `maintain`에 만료된 표식 회수를 연결한다(기존 보관 정리 흐름과 같은 자리).
   6. 테스트 이전과 신규 테스트.
   7. 문서: [일정 모듈 지침](../src/callops/schedule/AGENTS.md), [서버 안내](p2-p3-server.md)의 Calendar 절.
-- **기존 테스트에 생기는 변화(의도된 계약 변경)**: [동기화 테스트](../tests/p3/test_calendar_sync.py) 15개 중 아래 3개는 "원격 쓰기와 로컬 쓰기가 한 트랜잭션"이라는 전제에 의존한다. 그 전제를 포기하는 것이 G1이므로 기대값을 바꾸고 이유를 이 문서와 테스트 주석에 적는다.
+- **기존 테스트에 생기는 변화(의도된 계약 변경)**: 코드를 확인한 결과(2026-12-03) 아래 2개만 "원격 쓰기와 로컬 쓰기가 한 트랜잭션"이라는 전제에 의존한다. 나머지는 `commit_mock_event`·`change_mock_event`·`mock_calendar_events`를 접점으로 쓰므로, G1이 이 접점의 이름과 동작을 유지하면 변경 없이 통과해야 한다. 기대값을 바꿀 때는 이유를 이 문서와 테스트 주석에 적는다.
 
 | 테스트 | 바뀌는 기대 |
 |---|---|
 | `test_simultaneous_web_edit_and_delete_share_one_version` | 한 요청만 성공하고 다른 요청은 `STALE_CALENDAR_SYNC` 또는 `CALENDAR_SYNC_IN_PROGRESS`로 거부, 최종 상태 일관 |
-| `test_simultaneous_web_and_provider_edits_cannot_both_commit` | 원격 변경을 모의 제공자 호출로 바꾸고 같은 불변식(양쪽이 동시에 커밋되지 않음) 유지 |
-| `test_db_failure_rolls_back_both_sides_and_latest_request_can_be_retried` | "양쪽 롤백"이 불가능해지므로, 로컬 반영 트랜잭션이 실패하면 표식이 남고 재시도가 `get_event` 대조로 복구되는 시험으로 교체 |
+| `test_db_failure_rolls_back_both_sides_and_latest_request_can_be_retried` | "양쪽 롤백"이 불가능해지므로, 로컬 반영 트랜잭션이 실패하면 표식이 남고 재시도·회수가 대조로 복구되는 시험으로 교체 |
+| `test_simultaneous_web_and_provider_edits_cannot_both_commit` | **변경 없이 통과할 것으로 예상.** 모의 제공자가 etag(버전) 불일치를 `ProviderPreconditionFailed`로 던지고 서비스가 `STALE_CALENDAR_SYNC`로 매핑하기 때문이다. 구현 뒤 확인하고 어긋나면 이 표를 고친다. |
 
 - **신규 테스트**: 동시 수정 두 요청에서 모의 제공자 호출이 1회, 만료된 표식을 `maintain`이 회수해 대조 후 이어감, 회수된 시도의 늦은 결과가 반영되지 않음, 제공자 예외 7종 각각의 서비스 동작, `ProviderNotOwned`가 쓰기를 막음.
 - **완료 기준**
   1. 마이그레이션 `015`가 임시 DB에서 적용되고 재적용 시 새로 적용되는 항목이 0개이며, 기존 모의 행이 `provider='mock'`으로 보존된다.
-  2. 위 3개를 제외한 동기화·일정 테스트가 **변경 없이** 통과한다.
-  3. 위 3개는 새 기대로 통과하고 변경 사유가 기록된다.
+  2. 위 표의 앞 2개를 제외한 동기화·일정 테스트가 **변경 없이** 통과한다(접점 `commit_mock_event`·`change_mock_event`·`mock_calendar_events`의 이름과 동작 유지).
+  3. 표의 앞 2개는 새 기대로 통과하고 변경 사유가 기록된다.
   4. 신규 테스트가 통과한다.
   5. `src/callops/` 안에 Google 관련 import와 호출이 0건이다(`grep`으로 확인).
   6. 기존 API 응답 형식과 화면이 달라지지 않는다(기존 화면·API 테스트가 변경 없이 통과).
   7. 하네스·P1·P2·P3가 통과한다. 환경 오류가 있으면 별도로 적는다.
 - **롤백**: 마이그레이션이 가산 변경이므로 코드를 되돌리면 이전 동작으로 복구된다.
+
+### G1 설계 (검토용, 2026-12-03)
+
+**코드에서 확인한 사실(설계의 근거)**
+
+- `mock_calendar_events`가 원격 저장소이자 로컬 사본 역할을 한꺼번에 한다. 서비스가 원격 상태(`remote_version`, 제목, 시각, 삭제 여부)를 이 테이블에서 바로 읽는다.
+- 테스트가 내부 함수 `commit_mock_event`와 `change_mock_event`를 가져와 `patch`로 바꿔 끼우고, 테이블도 직접 읽는다([일정 테스트](../tests/p3/test_schedule_candidates.py) 4곳, [동기화 테스트](../tests/p3/test_calendar_sync.py) 2곳, P1 기반 테스트). 이 이름과 동작이 바뀌면 많은 테스트가 깨진다.
+- P1 기반 테스트가 두 테이블에 값을 **위치 지정으로 일부만** 넣는다(`calendar_deliveries`에 4개, `mock_calendar_events`에 2개). 새 컬럼은 NULL 허용이거나 기본값이 있어야 한다.
+- `request_delete()`([통화 서비스](../src/callops/calls/service.py))가 사적 전환 때 `mock_calendar_events`의 제목·시각을 비운다. 원격은 건드리지 않는다는 F07 9번 규칙과 같은 방향이다.
+- 모의 원격 쓰기와 로컬 `schedules` 쓰기가 지금은 한 트랜잭션이다. 그래서 "DB 실패 시 양쪽이 같이 롤백된다"를 시험한다.
+
+**결정**
+
+1. **사본 테이블**: 기존 `mock_calendar_events`를 "원격 사본"으로 계속 쓴다. 이름은 바꾸지 않는다(위 테스트 접점과의 호환). 컬럼을 추가한다: `provider`(기본값 `'mock'`), `calendar_id`(NULL 허용), `etag`(NULL 허용), `fetched_at`(NULL 허용). 기본값 덕분에 기존 행과 위치 지정 삽입이 그대로 동작하고, 기존 모의 행은 자동으로 `provider='mock'`이 된다. Google 구현 단계에서 이름 정리가 필요하면 별도 마이그레이션으로 한다.
+2. **모의 제공자는 이 테이블의 행을 원격으로 직접 읽고 쓴다.** 따라서 모의에서는 "사본 갱신"이 제공자 호출 결과와 같다. 서비스의 사본 반영은 제공자가 돌려준 `RemoteEvent`로 행을 덮어쓰는 멱등 연산이며, 버전 번호는 제공자가 정한다. Google 구현은 응답의 etag가 바뀔 때 버전을 1 올려 같은 방식으로 반영한다.
+3. **접점 유지**: `commit_mock_event(service, candidate_id, revision, event_id)`와 `change_mock_event(service, schedule_id, form)`의 이름·인자·예외(`TimeoutError`)를 유지한다. 생성 흐름은 `send_schedule`이 `commit_mock_event`를 부르고 그 안에서 제공자 생성을 호출한다. 호출 직전에 승인·비공개·기한을 다시 검사하므로 "비공개로 바뀐 뒤 생성" 시험의 결과도 같다.
+4. **진행 중 표식**: `calendar_deliveries`에 `sync_attempt`(uuid), `sync_lease_until`(timestamptz), `sync_intent`(jsonb: 동작, 기준 revision·버전, 보낼 값)를 NULL 허용으로 추가한다. 선점은 조건부 갱신으로 한다(`표식이 없거나 임대가 만료됐고 revision·버전이 기대와 같을 때만`). 선점하지 못하면 `CALENDAR_SYNC_IN_PROGRESS`(409)이다. 임대 길이는 60초로 제안한다(제공자 시간 제한 30초에 여유).
+5. **수정·삭제 흐름**:
+   - 트랜잭션 1: 낙관적 검사와 표식 선점.
+   - 트랜잭션 밖: 제공자 `update`/`delete`. 모의 제공자는 etag(버전)가 다르면 `ProviderPreconditionFailed`를 던지고 서비스가 이를 기존 오류 `STALE_CALENDAR_SYNC`로 바꾼다.
+   - 트랜잭션 2: 시도 ID가 내 것이고 일정과 통화가 여전히 유효한지 확인한 뒤 사본·`schedules`·`calendar_deliveries`를 갱신하고 표식을 해제한다. 확인에 실패하면 로컬은 바꾸지 않고 회수 절차로 넘긴다.
+   - 가져오기(`pull`)는 제공자 `get_event`로 사본을 갱신한 뒤 같은 표식 규칙으로 로컬에 반영한다.
+6. **표식 회수**: `recover_stale_syncs(service)`가 만료된 표식을 처리한다. 네트워크 호출이 있으므로 `Service.maintain()`(트랜잭션 안) 밖에서, `manage.py maintain`이 이어서 호출하게 한다(정확한 연결 위치는 구현 때 `scripts/manage.py`를 읽고 확정). 처리 규칙은 원격이 `sync_intent`와 같으면 트랜잭션 2를 이어서 완료하고, 원격이 기준 버전 그대로면 표식만 해제하고(사용자가 다시 시도), 그 밖이면 표식만 해제해 일반 상태 판정(`remote_changed`/`conflict`)에 맡긴다.
+7. **사적 전환과의 상호작용**: `request_delete()`는 변경하지 않는다(사본 본문 비우기, 원격은 건드리지 않음). 진행 중 표식이 있어도 트랜잭션 2가 일정·통화 상태를 확인하므로 로컬 일정이 되살아나지 않는다. 이 경로를 시험에 추가한다.
+8. **마이그레이션 `015`**: 위 컬럼 추가만 한다(가산 변경). 기존 행 이관이 없고, 롤백은 코드 되돌리기로 충분하다.
+
+**이 설계가 계획과 충돌하거나 바꾸는 곳**: 없음. 다만 위 사실 때문에 G1 시작 때 적어 둔 "기존 테스트 3개 변경"이 **2개**로 줄고, 접점(`commit_mock_event`·`change_mock_event`·`mock_calendar_events`)을 유지하는 것이 G1의 새 완료 기준이 된다.
 
 ### G2. Google 제공자와 생성 흐름
 
