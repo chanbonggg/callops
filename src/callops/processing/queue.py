@@ -41,6 +41,65 @@ class Queue:
         return (self.service.safe_path('artifacts', str(artifact['id'])), artifact['sha256'],
                 artifact['expires_at'], artifact['id'], artifact['version'])
 
+    @staticmethod
+    def current_recording_jobs(conn, recording_id):
+        stt = conn.execute("""SELECT j.id,j.stage,j.status,j.error_code,a.result_artifact_id
+            FROM callops.jobs j LEFT JOIN callops.attempts a ON a.id=j.active_attempt
+            WHERE j.recording_id=%s AND j.stage='STT'
+            ORDER BY j.pipeline_version DESC LIMIT 1""", (recording_id,)).fetchone()
+        analysis = None
+        if stt and stt['result_artifact_id']:
+            analysis = conn.execute("""SELECT id,stage,status,error_code,input_artifact_id
+                FROM callops.jobs WHERE recording_id=%s AND stage='ANALYSIS' AND input_artifact_id=%s
+                ORDER BY pipeline_version DESC LIMIT 1""", (recording_id, stt['result_artifact_id'])).fetchone()
+        return stt, analysis
+
+    def check_retry_input(self, conn, job, recording):
+        path, *_ = self.input_info(conn, job, recording, self.service.clock())
+        if not path.is_file():
+            raise Conflict('INPUT_MISSING')
+
+    def recording_status(self, recording_id):
+        with self.service.transaction() as conn:
+            recording = self.service.recording(conn, recording_id)
+            if recording['classification_status'] != 'BUSINESS_APPROVED' or recording['deletion_state'] != 'NONE':
+                return {}
+            stages = {}
+            for job in self.current_recording_jobs(conn, recording['id']):
+                if job is None:
+                    continue
+                input_error = None
+                if job['status'] == 'FAILED_MANUAL':
+                    try:
+                        self.check_retry_input(conn, job, recording)
+                    except Conflict as exc:
+                        input_error = str(exc)
+                elif job['status'] == 'CANCELLED' and job['error_code'] == 'INPUT_EXPIRED':
+                    input_error = 'INPUT_EXPIRED'
+                stages[job['stage']] = job | {'input_error': input_error}
+            return stages
+
+    def retry_failed_recording_job(self, recording_id, failed_job_id):
+        with self.service.transaction() as conn:
+            recording = self.service.recording(conn, recording_id)
+            if recording['classification_status'] != 'BUSINESS_APPROVED' or recording['deletion_state'] != 'NONE':
+                raise Conflict('RECORDING_UNAVAILABLE')
+            job = next((row for row in self.current_recording_jobs(conn, recording['id'])
+                        if row and row['id'] == failed_job_id), None)
+            if job and job['status'] == 'CANCELLED' and job['error_code'] == 'INPUT_EXPIRED':
+                raise Conflict('INPUT_EXPIRED')
+            if not job or job['status'] != 'FAILED_MANUAL':
+                raise Conflict('RETRY_STATE_CHANGED')
+            self.check_retry_input(conn, job, recording)
+            # A new version keeps prior results and candidate approvals tied to their original jobs.
+            conn.execute("""INSERT INTO callops.jobs (id,recording_id,stage,input_artifact_id,pipeline_version,retry_at)
+                SELECT %s,%s,%s,%s,MAX(pipeline_version)+1,%s FROM callops.jobs
+                WHERE recording_id=%s AND stage IN ('STT','ANALYSIS')""",
+                (uuid4(), recording['id'], job['stage'], job.get('input_artifact_id'), self.service.clock(),
+                 recording['id']))
+            conn.execute("""UPDATE callops.attempts SET cleanup_requested=true
+                WHERE job_id=%s AND NOT cleaned AND NOT cleanup_requested""", (job['id'],))
+
     def reap(self):
         # Apply input expiry and lease timeouts at the same cutoff.
         now = self.service.maintain()

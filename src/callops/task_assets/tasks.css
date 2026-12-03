@@ -289,6 +289,9 @@ html { scroll-padding-bottom: 76px; }
 .call-heading { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
 .call-heading h2 { min-width: 0; }
 .call-heading .count { flex: none; margin: 0; }
+.processing-stage { display: grid; gap: 6px; }
+.processing-stage + .processing-stage { border-top: 1px solid var(--line); padding-top: 8px; }
+.processing-stage h3 { margin: 0; font-size: 14px; }
 .date-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .date-range input[type="date"] { padding-inline: 8px; font-size: 14px; }
 .search-modes > a { min-width: 0; text-align: center; }

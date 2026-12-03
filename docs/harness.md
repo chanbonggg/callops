@@ -52,6 +52,7 @@ python scripts/check.py --phase P3
 | `tests/p3/` 파일 | 확인 범위 |
 |---|---|
 | `test_queue.py` | 큐·임대·기한·ACK·취소 청소 |
+| `test_processing_retry.py` | 통화 상세의 단계별 상태, 최종 실패 복구, 기존 입력 재사용, 동시 재시도·만료 차단, 승인 항목 보존 |
 | `test_real_worker.py` | 실제 결과 형식의 선택 수락, 고정 전사 분석, 결과 상태와 무음 |
 | `test_rag.py` | pgvector 검색과 질문 작업, POSIX에서 데스크톱 루프의 두 RAG 단계·ACK 유실 복구·사본 청소 |
 | `test_audio_formats.py` | 형식별 수신·호환 재생 |

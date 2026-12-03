@@ -9,6 +9,7 @@
 | 경로 | 사용처 |
 |---|---|
 | `/`, `/recordings/{recording_id}` | 통화 목록과 상세. 녹음 하위 경로에서 분류, 메타데이터, 전사·원음, 일정·할 일 후보를 처리한다. [통화 라우트](../src/callops/calls/routes.py) · [일정 라우트](../src/callops/schedule/routes.py) |
+| `POST /recordings/{recording_id}/retry/{job_id}` | 통화 상세에서 현재 최종 실패 작업의 단계만 다시 등록한다. CSRF 폼을 받고 성공 시 상세로 303을 반환한다. [재시도 계약](../docs/p2-p3-server.md#통화-상세의-처리-상태와-다시-시도) |
 | `/search`, `/questions` | 전사 검색과 질문. RAG를 켜면 질문 상태 페이지가 추가된다. [검색 라우트](../src/callops/search/routes.py) |
 | `/tasks`, `/api/tasks` | 할 일 화면과 목록·생성·변경 API. [할 일 라우트](../src/callops/tasks.py) |
 | `/schedules`, `/api/schedules` | 캘린더 화면과 목록, 직접 입력 및 연결 일정 관리 API. [일정 라우트](../src/callops/schedule/routes.py) |

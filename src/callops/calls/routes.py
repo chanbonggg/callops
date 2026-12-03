@@ -25,9 +25,26 @@ METADATA_ERRORS = {
     'INVALID_COUNTERPARTY': '통화 상대는 줄바꿈 없이 100자 이내로 입력하세요.',
     'INVALID_CALL_TIME': '실제 통화 시각을 확인해 주세요.',
 }
+PROCESSING_STATUS = {
+    'WAITING_FOR_WORKER': '워커 대기',
+    'WAITING_FOR_FILE': '입력 파일 대기',
+    'PREPARING': '처리 중',
+    'RUNNING': '처리 중',
+    'UPLOADING': '처리 중',
+    'RETRY_WAIT': '자동 재시도 대기',
+    'SUCCEEDED': '완료',
+    'FAILED_MANUAL': '최종 실패',
+    'CANCEL_REQUESTED': '취소 중',
+    'CANCELLED': '취소됨',
+}
+RETRY_ERRORS = {
+    'RETRY_STATE_CHANGED': '처리 상태가 바뀌었습니다. 아래에서 현재 상태를 확인하세요.',
+    'INPUT_EXPIRED': '입력 보관 기한이 지나 다시 시도할 수 없습니다.',
+    'INPUT_MISSING': '보관 중인 입력을 찾을 수 없어 다시 시도할 수 없습니다.',
+}
 
 
-def routes(service):
+def routes(service, queue):
     def index(request):
         filters = {name: request.query_params.get(name, '') for name in ('counterparty', 'from_date', 'to_date')}
         error = None
@@ -57,7 +74,7 @@ def routes(service):
             return detail(request, form=form, error=error)
         return RedirectResponse(f'/recordings/{recording_id}', status_code=302)
 
-    def detail(request, *, form=None, error=None):
+    def detail(request, *, form=None, error=None, retry_error=None):
         recording_id, pinned = request.path_params['recording_id'], request.path_params.get('artifact_id')
         row, artifact, result = service.transcript(recording_id, pinned, include_summary=not pinned)
         audio_available = not audio_expired(row, service.clock()) and service.audio_path(row).is_file()
@@ -65,12 +82,27 @@ def routes(service):
         if result and not pinned:
             _, candidates = review_candidates(service, recording_id)
             candidates = [candidate for candidate in candidates if candidate['transcript_id'] == artifact['id']]
+        processing = None
+        if not pinned and row['classification_status'] == 'BUSINESS_APPROVED':
+            processing = queue.recording_status(recording_id)
         return TEMPLATES.TemplateResponse(request, 'detail.html', {
             'row': row, 'artifact': artifact, 'result': result, 'audio_available': audio_available,
             'transcript_warnings': TRANSCRIPT_WARNINGS,
             'call_timezone': CALL_TIMEZONE, 'csrf': request.state.login['csrf'], 'active_nav': 'calls',
             'pinned': pinned, 'form': form, 'error': error, 'candidates': candidates,
-        }, status_code=409 if error else 200)
+            'processing': processing, 'processing_status': PROCESSING_STATUS, 'retry_error': retry_error,
+        }, status_code=409 if error or retry_error else 200)
+
+    def retry_processing(request):
+        recording_id = request.path_params['recording_id']
+        try:
+            queue.retry_failed_recording_job(recording_id, request.path_params['job_id'])
+        except Conflict as exc:
+            message = RETRY_ERRORS.get(str(exc))
+            if message is None:
+                raise
+            return detail(request, retry_error=message)
+        return RedirectResponse(f'/recordings/{recording_id}', status_code=303)
 
     def audio(request):
         preview = request.query_params.get('play') == 'pcm'
@@ -144,6 +176,7 @@ def routes(service):
         Route('/', index),
         Route('/recordings/{recording_id:uuid}/metadata', metadata, methods=['POST']),
         Route('/recordings/{recording_id:uuid}', detail),
+        Route('/recordings/{recording_id:uuid}/retry/{job_id:uuid}', retry_processing, methods=['POST']),
         Route('/recordings/{recording_id:uuid}/task-candidates', task_candidates, methods=['GET', 'POST']),
         Route('/recordings/{recording_id:uuid}/transcripts/{artifact_id:uuid}', detail, name='transcript'),
         Route('/recordings/{recording_id:uuid}/audio', audio),

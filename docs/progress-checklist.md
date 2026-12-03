@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | 로그인 `/login` | 세션 로그인·로그아웃, 인증·시도 제한 | [36~39 · 승인된 로그인 시안](https://www.figma.com/design/FTB08BRgu0d4mXnIWlg8MP?node-id=66-1090)을 [반응형 로그인 폼](../src/callops/auth/templates/login.html)에 반영 | [로컬 Chrome 320px·390px·1090px와 홈서버 HTTPS 검증](#검증과-git-상태) |
 | 통화 목록 `/` | 상대·한국 날짜 필터, 상태, 상세 링크 | 01. [목록 템플릿](../src/callops/calls/templates/index.html)에 공통 헤더·하단 메뉴·카드 적용 | [통화 화면 검증 기록](#검증과-git-상태) |
-| 통화 상세·인용 `/recordings/{id}` | 원음, 상대·시각 입력, 분류, 전사·고정 인용, 요약, 일정 후보 | 02·19. [상세 템플릿](../src/callops/calls/templates/detail.html)에 분류 전·업무·고정 근거·전사 및 원음 사용 불가 상태 반영 | [통화 화면 검증 기록](#검증과-git-상태) |
+| 통화 상세·인용 `/recordings/{id}` | 원음, 상대·시각 입력, 분류, 전사·고정 인용, 요약, 일정 후보, 전사·분석 상태와 최종 실패 재시도 | 02·19. [상세 템플릿](../src/callops/calls/templates/detail.html)에 분류 전·업무·고정 근거·전사 및 원음 사용 불가 상태 반영 | Chrome 390px·1090px에서 완료된 전사와 분석 실패를 확인했고 390px에서 분석 재시도 후 워커 대기를 확인했다. [기존 통화 화면 검증](#검증과-git-상태) · [실패 복구 통합 검사](../tests/p3/test_processing_retry.py) |
 | 전사 검색 `/search` | 키워드·거래처·기간 필터, 일치 발화와 인용 | 03. [검색 템플릿](../src/callops/search/templates/search.html)에 공통 UI와 통화 질문 전환 적용 | [통화 화면 검증 기록](#검증과-git-상태) |
 | 통화 질문 `/questions` | 어휘 기반 질문, 선택 설정에서 pgvector·GPU 워커 연동 | [질문 템플릿](../src/callops/search/templates/question.html)에 색인·대기·답변·보류·만료 상태 반영 | VPN의 실제 GPU와 웹을 연결한 검증 대기 |
 | 일정 후보 검토 | 근거, 제목·시각 수정, 승인·거절·revision 검사 | [20 공통 UI 승인안](https://www.figma.com/design/FTB08BRgu0d4mXnIWlg8MP?node-id=32-925)을 [후보 검토 템플릿](../src/callops/schedule/templates/review.html)에 반영 | [후보 검토 검증 기록](#검증과-git-상태) |
@@ -33,6 +33,8 @@ Ubuntu와 임시 PostgreSQL에서 P3 회귀와 로컬 D5를 검증했다. 홈서
 ### 1. 통화 목록·상세·전사 검색 UI 반영
 
 **UI 반영(2026-11-17)** — [승인된 Figma 시안](https://www.figma.com/design/FTB08BRgu0d4mXnIWlg8MP?node-id=24-931)을 기준으로 목록·상세·전사 검색에 공통 모바일 배치를 적용했다. 통화 정보 저장과 분류를 상세에 모았고, 하단 전사 검색은 `/search`를 열며 상단에서 `/questions`로 이동한다. 원본 재생을 시작한 뒤에는 브라우저의 재생·일시정지·탐색 컨트롤을 사용한다. 버전이 고정된 근거 화면은 해당 구간을 강조하고 같은 버전의 다른 구간도 확인할 수 있다.
+
+**처리 실패 복구** — WSL의 임시 PostgreSQL 16.15·pgvector 0.6.0에서 하네스 7개, P1 3개, P2 21개, P3 90개가 통과했다. 분석 최종 실패 뒤 기존 전사로 요약과 후보를 저장했고, 그동안 새 전사 작업은 0건이었다. 원음으로 전사 복구, 동시 요청, 보관 기한 경계, 승인 일정과 완료 할 일의 보존을 검증했다. [실패 복구 통합 검사](../tests/p3/test_processing_retry.py)
 
 ### 2. 로컬 브라우저에서 조작 흐름 확인
 

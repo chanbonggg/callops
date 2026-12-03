@@ -95,7 +95,7 @@ def create_app(settings, *, secret=None, owner=None, password_hash=None, workers
     rag = Rag(service, owner) if rag_enabled else None
     queue = Queue(service, real_worker=real_worker, rag=rag)
     app = Starlette(
-        routes=auth.routes(service, owner, password_hash) + call_routes(service)
+        routes=auth.routes(service, owner, password_hash) + call_routes(service, queue)
         + worker_routes(queue) + search_routes(service, rag) + schedule_routes(service, owner) + task_routes(service)
         + notification_routes(service),
         middleware=[

@@ -101,6 +101,14 @@ python scripts/manage.py serve --cert ABSOLUTE_CERT_PATH --key ABSOLUTE_PRIVATE_
 
 `src/callops/processing/fake_worker.py`는 실제 워커 API를 통해 합성 결과를 처리한다. 가짜 STT 워커는 수신과 같은 디코더에서 읽은 재생 길이와 가상 텍스트로 구간 결과를 만든다. 가짜 분석 워커는 기본으로 합성 텍스트를 반환하고, `events`를 명시하면 합성 일정 후보를 반환한다. [실제 워커](../ai-worker/README.md#d5-워커-실행--wsl-데스크톱)도 같은 API에서 승인·임대·파일 보관 검사를 받는다.
 
+### 통화 상세의 처리 상태와 다시 시도
+
+업무 통화 상세는 전사와 분석의 워커 대기·처리 중·자동 재시도 대기·완료·최종 실패를 각각 표시한다. 상태를 새로고침해 자동 처리의 진행을 확인할 수 있다. 분석이 실패해도 보관 중인 전사와 구간 원음은 계속 열 수 있다.
+
+최종 실패한 단계에만 **전사 다시 시도** 또는 **분석 다시 시도**가 표시된다. 전사는 보관 중인 원음을, 분석은 실패한 작업에 고정된 전사 ID와 버전을 다시 사용한다. 입력 파일이 만료됐거나 없어졌다면 상세에서 이유를 안내한다. 원음만 만료된 경우에는 보관 중인 전사로 분석을 다시 시도할 수 있다.
+
+브라우저 폼은 실패한 작업의 ID를 `POST /recordings/{recording_id}/retry/{job_id}`에 제출한다. 서버는 업무 승인, 현재 작업과의 일치 여부, 최종 실패 상태, 입력 보관 기한과 파일 존재를 같은 트랜잭션에서 확인하고 해당 단계의 새 버전을 한 건만 등록한다. 등록은 상세로 돌아가는 303을 반환하고, 중복 요청이나 입력 만료는 상세에서 409로 안내한다. 새 분석 결과는 별도 후보로 저장되며 기존 승인 일정·할 일과 승인 기록은 보존된다. [통합 검사](../tests/p3/test_processing_retry.py)
+
 ### 합성 전사 결과 스키마와 조회
 
 공통 필드는 `schema_version`·`job_id`·`attempt_id`·`input_artifact_id`·`input_artifact_version`·`input_sha256`·`synthetic`다. `synthetic`은 true여야 한다. 기존 버전 1은 `text` 필드를 사용하며 STT·ANALYSIS 결과로 계속 수락한다. STT 버전 2는 `segments`, ANALYSIS 버전 2는 `events`와 선택 필드 `summary`를 사용한다.

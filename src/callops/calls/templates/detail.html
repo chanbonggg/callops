@@ -31,6 +31,41 @@
 </section>
 {% endif %}
 
+{% if processing is not none %}
+<section class="card" id="processing" aria-labelledby="processing-title">
+  <h2 id="processing-title">처리 상태</h2>
+  {% if retry_error %}<p class="error" role="alert">{{ retry_error }}</p>{% endif %}
+  {% for stage, title, input_name in [('STT', '전사', '원음'), ('ANALYSIS', '분석', '전사')] %}
+  {% set job = processing.get(stage) %}
+  <div class="processing-stage">
+    <div class="call-heading">
+      <h3>{{ title }}</h3>
+      <span class="count">
+        {%- if job %}{{ processing_status[job.status] }}
+        {%- elif stage == 'ANALYSIS' and processing.get('STT') and processing.STT.status not in ('SUCCEEDED', 'CANCELLED') %}전사 완료 후 시작
+        {%- else %}작업 없음{% endif %}
+      </span>
+    </div>
+    {% if job and job.input_error == 'INPUT_EXPIRED' %}
+    <p class="hint">{{ input_name }} 보관 기한이 지나 다시 시도할 수 없습니다.</p>
+    {% elif job and job.input_error == 'INPUT_MISSING' %}
+    <p class="hint">보관 중인 {{ input_name }} 파일을 찾을 수 없어 다시 시도할 수 없습니다.</p>
+    {% elif job and job.status == 'FAILED_MANUAL' %}
+    <form method="post" action="{{ recording_url }}/retry/{{ job.id }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="secondary standalone">{{ title }} 다시 시도</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% if processing.values()|selectattr('status', 'in', ('WAITING_FOR_WORKER', 'WAITING_FOR_FILE', 'PREPARING', 'RUNNING', 'UPLOADING', 'RETRY_WAIT'))|first %}
+  <form method="get" action="{{ recording_url }}">
+    <button class="secondary standalone">상태 새로고침</button>
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+
 {% if editable %}
 <form class="card" method="post" action="{{ recording_url }}/metadata">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -59,6 +94,9 @@
   {% if row.summary %}
   <section class="card">
     <div class="call-heading"><h2>{{ '요약' if row.analysis.synthetic else 'AI 요약' }}</h2>{% if row.analysis.synthetic %}<span class="count">합성 요약</span>{% endif %}</div>
+    {% if processing and processing.get('ANALYSIS') and processing.ANALYSIS.status != 'SUCCEEDED' %}
+    <p class="hint">이전에 완료된 분석의 요약입니다.</p>
+    {% endif %}
     <p>{{ row.summary.text }}</p>
     <div class="call-links">
       {% for segment_id in row.summary.segment_ids %}
