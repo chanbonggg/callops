@@ -1,0 +1,280 @@
+{
+  "id": "CallOpsNotify014",
+  "name": "CallOps / 통화 분류 및 결과 검토 알림",
+  "active": false,
+  "nodes": [
+    {
+      "id": "f734b476-bb4a-4634-85ab-df99e98a9549",
+      "name": "Manual test",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "48226360-cb8a-46f2-b159-14d140fac270",
+      "name": "Every minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "1ab6c5a7-f40f-4808-b35a-d63acf8e3283",
+      "name": "Endpoints",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        100
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: {\n  callopsBase: 'https://callops.invalid',\n  reviewBase: 'https://review.invalid',\n  pushBase: 'https://push.invalid',\n  pushTopic: 'replace-with-approved-topic'\n} }];"
+      }
+    },
+    {
+      "id": "2fb763ae-c108-4f75-b6f9-73e43ee745fd",
+      "name": "Claim notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Endpoints').first().json.callopsBase + '/notification-api/claim' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 10000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "aac8b8bb-8f14-410a-9d87-8ae07e78da90",
+      "name": "Build push",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const reply = $input.first().json;\nif (!Object.hasOwn(reply, 'notification')) throw new Error('CLAIM_REQUEST_FAILED');\nconst { notification } = reply;\nif (!notification) return [];\nconst messages = {\n  CLASSIFICATION_PENDING: '통화 분류가 필요합니다.',\n  REVIEW_READY: '통화 결과를 검토할 수 있습니다.'\n};\nif (!Object.hasOwn(messages, notification.status)) throw new Error('UNKNOWN_NOTIFICATION_STATUS');\nconst { reviewBase, pushTopic } = $('Endpoints').first().json;\nif (!/^\\/notification-review\\/[0-9a-f-]{36}$/.test(notification.review_path)) {\n  throw new Error('INVALID_REVIEW_PATH');\n}\nreturn [{ json: {\n  topic: pushTopic,\n  message: messages[notification.status],\n  click: reviewBase + notification.review_path\n} }];"
+      }
+    },
+    {
+      "id": "267bd32f-f75a-4fcc-ab9e-bc9dc7bc57ef",
+      "name": "Publish push",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Endpoints').first().json.pushBase }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fe96b61d-bfee-4635-aa1c-29e9d86a574d",
+      "name": "Delivery outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const { statusCode } = $input.first().json;\nconst notification = $('Claim notification').first().json.notification;\nlet outcome = 'UNKNOWN';\nif (statusCode >= 200 && statusCode < 300) outcome = 'SENT';\nif ([400, 401, 403, 404, 413, 429].includes(statusCode)) outcome = 'FAILED';\nreturn [{ json: { id: notification.id, attempt_id: notification.attempt_id, outcome } }];"
+      }
+    },
+    {
+      "id": "b76e8521-141e-445b-987b-111432030ea6",
+      "name": "Record outcome",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Endpoints').first().json.callopsBase + '/notification-api/' + $json.id + '/result' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 10000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ attempt_id: $json.attempt_id, outcome: $json.outcome }) }}"
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "8a036b3c-f76a-40dd-81b4-5aae632f1f43",
+      "name": "Check outcome recorded",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const recorded = $input.first().json.status;\nif (recorded !== $('Delivery outcome').first().json.outcome) throw new Error('RESULT_REPORT_FAILED');\nreturn [{ json: { status: recorded } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Manual test": {
+      "main": [
+        [
+          {
+            "node": "Endpoints",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Endpoints": {
+      "main": [
+        [
+          {
+            "node": "Claim notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim notification": {
+      "main": [
+        [
+          {
+            "node": "Build push",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build push": {
+      "main": [
+        [
+          {
+            "node": "Publish push",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publish push": {
+      "main": [
+        [
+          {
+            "node": "Delivery outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delivery outcome": {
+      "main": [
+        [
+          {
+            "node": "Record outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every minute": {
+      "main": [
+        [
+          {
+            "node": "Endpoints",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record outcome": {
+      "main": [
+        [
+          {
+            "node": "Check outcome recorded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "executionTimeout": 45
+  }
+}

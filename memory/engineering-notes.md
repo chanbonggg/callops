@@ -9,6 +9,6 @@
 ## 현재 구현의 범위
 
 - 브라우저 로그인은 설정으로 지정한 소유자 한 명을 대상으로 한다. 다른 사용자 계정을 추가하는 기능에는 로그인과 데이터 소유 범위를 함께 설계해야 한다. [로그인 구현](../src/callops/auth/routes.py) · [앱 설정](../src/callops/web.py)
-- 일정 전송과 동기화는 DB에 저장하는 모의 Calendar 구현을 사용한다. 통화 수집 진입점은 파일명과 완료 체크섬을 받는 관리 명령이다. 실제 외부 연동과 환경별 검증 상태는 [진행 체크리스트](../docs/progress-checklist.md)에서 관리한다. [Calendar 구현](../src/callops/schedule/calendar.py) · [수집 명령](../scripts/manage.py)
+- 일정 전송과 동기화는 DB에 저장하는 모의 Calendar 구현을 사용한다. 홈서버의 SFTP 자동 수신과 완료 체크섬을 받는 수동 수신은 같은 검증·중복 방지 경로를 공유한다. 분류와 검토는 웹에서 직접 한다. 실제 외부 연동과 환경별 검증 상태는 [진행 체크리스트](../docs/progress-checklist.md)에서 관리한다. [Calendar 구현](../src/callops/schedule/calendar.py) · [수집 명령](../scripts/manage.py)
 - 벡터 검색은 전사 범위와 모델 해시로 청크를 필터링한 뒤 코사인 거리로 정렬한다. 현재 마이그레이션에는 벡터 검색용 ANN 인덱스가 없다. 임베딩을 교체할 때는 서버의 모델 해시·1024차원 계약, 워커 출력과 기존 청크를 함께 검토한다. [벡터 검색](../src/callops/processing/rag.py) · [RAG 스키마](../migrations/013_call_rag.sql) · [워커 임베딩](../ai-worker/app/rag.py)
 - RAG 통합 테스트의 데스크톱 워커 프로세스 왕복은 POSIX에서 실행한다. Windows의 서버 테스트 결과를 그 경로의 실행 결과로 기록하지 않는다. [RAG 통합 테스트](../tests/p3/test_rag.py)

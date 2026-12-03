@@ -16,6 +16,10 @@
 | `migrate` | `migration` 프로필에서 `manage.py migrate`를 실행한다. 별도 `migration.env`를 받는다. |
 | `web` | DB가 준비되면 Uvicorn으로 HTTPS를 제공한다. 호스트 VPN IP의 8443 포트와 외부 `proxy-shared` 네트워크에 연결되며 허용 호스트를 검사한다. [앱 Dockerfile](../deploy/server/Dockerfile) · [서버 시작점](../deploy/server/serve.py) |
 | `maintenance` | 웹이 준비된 뒤 `manage.py maintain`을 실행한다. 각 실행이 끝나면 300초를 기다렸다가 반복한다. |
+| `sftp` | `sftp` 프로필에서 Tailscale IP의 2222 포트로 녹음을 받는다. 수신 전용 폴더와 계정을 사용한다. |
+| `receive` | `sftp` 프로필에서 `manage.py receive`를 반복해 완료 파일을 자동 등록한다. |
+
+운영에서는 사용자가 웹을 직접 확인한다. 선택 기능인 푸시를 시험할 때는 공용 n8n에 워크플로우를 비활성 상태로 가져와 전용 credential과 시험 토픽을 사용한다. [C4 연동 계약](../docs/01-project.md#c4--공용-n8n에-callops-알림-연결)
 
 ## 데스크톱 워커
 

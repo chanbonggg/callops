@@ -77,7 +77,7 @@ class Service:
             self.safe_path(name)
 
     def safe_path(self, area, name=None):
-        if area not in {'sync-inbox', 'quarantine', 'artifacts'}:
+        if area not in {'sync-inbox', 'quarantine', 'artifacts', 'sftp-drop'}:
             raise Conflict('INVALID_PATH')
         if name is not None and (not isinstance(name, str) or not name or len(name) > 240
                 or name in {'.', '..'} or any(c in name for c in '/\\:\x00')
@@ -355,8 +355,8 @@ class Service:
     def maintain(self):
         """Run cleanup and return the cutoff used for this pass.
 
-        With DB unavailable, ingestion fails before copying. Real transfer control
-        is deliberately not connected until C7 can prove it stops incoming writes.
+        With DB unavailable, the SFTP importer leaves uploads in the bounded
+        transfer directory until the database is available again.
         """
         with self.transaction() as conn:
             now = self.clock()

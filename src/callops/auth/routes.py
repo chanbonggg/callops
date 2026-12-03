@@ -4,6 +4,7 @@ import hmac
 import secrets
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import psycopg
 from starlette.concurrency import run_in_threadpool
@@ -41,7 +42,7 @@ def login_error(request, error, status_code):
     return JSONResponse({'error': error}, status_code=status_code, headers=headers)
 
 
-def authenticate(app, *, service, workers):
+def authenticate(app, *, service, workers, notification_token):
     def load_login(token):
         with service.transaction() as conn:
             return conn.execute('SELECT * FROM callops.sessions WHERE token_hash=%s AND expires_at>%s',
@@ -49,6 +50,13 @@ def authenticate(app, *, service, workers):
 
     async def check_access(request):
         path = request.scope['path']
+        if path.startswith('/notification-api/'):
+            credential = request.headers.get('Authorization', '')
+            if not notification_token or not hmac.compare_digest(
+                    credential.encode(), ('Bearer ' + notification_token).encode()):
+                return PlainTextResponse('Unauthorized', status_code=401)
+            return None
+
         if path.startswith('/worker/'):
             credential = request.headers.get('Authorization', '')
             matches = [name for name, token in workers.items()
@@ -63,13 +71,18 @@ def authenticate(app, *, service, workers):
 
         if path != '/login':
             token = request.session.get('token', '')
-            if not token:
-                return PlainTextResponse('Unauthorized', status_code=401)
             try:
-                request.state.login = await run_in_threadpool(load_login, token)
+                request.state.login = await run_in_threadpool(load_login, token) if token else None
             except (psycopg.Error, OSError):
                 return JSONResponse({'error': 'STORAGE_UNAVAILABLE'}, status_code=503)
             if request.state.login is None:
+                if request.method in ('GET', 'HEAD') and path.startswith('/notification-review/'):
+                    try:
+                        destination = UUID(path.removeprefix('/notification-review/'))
+                    except ValueError:
+                        return PlainTextResponse('Not Found', status_code=404)
+                    request.session['notification_review'] = str(destination)
+                    return RedirectResponse('/login', status_code=303)
                 return PlainTextResponse('Unauthorized', status_code=401)
 
         if request.method not in ('GET', 'HEAD', 'OPTIONS'):
@@ -132,9 +145,10 @@ def routes(service, owner, password_hash):
                 conn.execute('INSERT INTO callops.sessions VALUES (%s,%s,%s)', (digest(token.encode()), csrf, now + SESSION_AGE))
         if error is not None:
             return login_error(request, *error)
+        destination = session.get('notification_review')
         session.clear()
         session['token'] = token
-        return RedirectResponse('/', status_code=302)
+        return RedirectResponse(f'/notification-review/{destination}' if destination else '/', status_code=302)
 
     def logout(request):
         with service.transaction() as conn:

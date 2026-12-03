@@ -35,7 +35,7 @@ python scripts/check.py --phase P3
 | `tests/fixtures/rag-final.json` | 최종 평가용 가상 통화 10건·질문 20개. 하네스가 개발 세트와의 중복, 근거 구간과 질문 범위를 검사한다. |
 | `tests/p1/` | 설정·실제 DB·마이그레이션·권한 경계 검사 |
 | `scripts/test_postgres.py` | 기존 서비스와 분리된 새 PostgreSQL에서 지정 단계 실행·정리 |
-| `tests/p2/`, `tests/p3/` | 수집·인증·분류·삭제 및 실제 큐/API 회귀 검사 |
+| `tests/p2/`, `tests/p3/` | SFTP 완료 수신·인증·분류·삭제 및 실제 큐/API 회귀 검사 |
 
 테스트 디렉터리는 `__init__.py`를 포함하고 `test_*.py`를 사용한다. 하네스는 테스트 개수와 실패를 검사할 뿐 테스트의 내용 충실도를 판정하지 못한다. 다음 표를 코드 리뷰에서 확인한다.
 
@@ -59,9 +59,10 @@ python scripts/check.py --phase P3
 | `test_schedule_candidates.py` | 일정 후보 검토, 직접 입력 일정, 월간 캘린더, 모의 전송 |
 | `test_calendar_sync.py` | 연결 일정 양방향 동기화·충돌 해결 |
 | `test_tasks.py`, `test_task_candidates.py` | 직접 입력 할 일, 통화 할 일 후보 |
+| `test_notifications.py` | 분류·검토 알림, 동시 claim·재시도·재알림, 인증·GET/HEAD·만료 |
 | `test_retention.py` | 30일·90일 만료와 부분 청소 |
 
-가짜 워커는 P3의 **실제 API**를 호출하고 합성 결과만 반환한다. Starlette ASGI 테스트 클라이언트와 실제 PostgreSQL로 인증·상태·파일 경로를 실행하며 대체 상태 머신을 만들지 않는다. Calendar는 PostgreSQL에 저장하는 모의 제공자(`schedule/calendar.py`)로만 검증한다. 실제 Google/n8n 어댑터는 아직 없으며 도입할 때 `Mock`으로 요청 횟수와 승인 스냅샷을 검사한다. 만료 검증은 주입한 시계를 사용한다.
+가짜 워커는 P3의 **실제 API**를 호출하고 합성 결과만 반환한다. Starlette ASGI 테스트 클라이언트와 실제 PostgreSQL로 인증·상태·파일 경로를 실행하며 대체 상태 머신을 만들지 않는다. Calendar는 PostgreSQL에 저장하는 모의 제공자(`schedule/calendar.py`)로만 검증한다. Google 실연동은 별도다. CallOps 알림의 제품 테스트는 전용 인증, PostgreSQL 상태 및 실제 API를 실행하며 n8n·ntfy 실연동은 격리한 환경에서 합성 데이터로 확인한다. 만료 검증은 주입한 시계를 사용한다.
 
 시험용 DB는 별도 이름·계정으로 구성하고 테스트 설정을 명시적으로 지정한다. 일반 `DATABASE_URL`이나 운영 `.env`를 자동 로드하지 않는다. DB가 없으면 단계 검사는 실패해야 한다. 데이터 초기화 코드는 테스트 대상 확인 없이 DROP/TRUNCATE하지 않는다.
 

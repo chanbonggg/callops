@@ -1,0 +1,33 @@
+name: callops-ntfy
+services:
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.3@sha256:874299b207a9815e7a0cf551b3a094241db7604fa2d274bbd86f569154b6ea51
+    command: serve
+    restart: unless-stopped
+    environment:
+      NTFY_AUTH_FILE: /var/lib/ntfy/user.db
+      NTFY_AUTH_DEFAULT_ACCESS: deny-all
+      NTFY_BASE_URL: https://chanserver.tail4b62d3.ts.net:8445
+      NTFY_AUTH_USERS: ${CALLOPS_NTFY_AUTH_USERS:?}
+      NTFY_AUTH_ACCESS: callops-publish:callops-test:wo,callops-subscribe:callops-test:ro
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      NTFY_CACHE_DURATION: 24h
+    ports:
+      - "127.0.0.1:2586:80"
+    networks:
+      default:
+        gw_priority: 1
+      callops-notify:
+        aliases: [callops-ntfy-internal]
+    volumes:
+      - data:/var/lib/ntfy
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+volumes:
+  data:
+networks:
+  callops-notify:
+    name: shared-callops-notify
+    external: true

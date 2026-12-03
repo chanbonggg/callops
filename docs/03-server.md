@@ -1,6 +1,6 @@
 # 3. 서버 — 프로젝트와 독립적인 공용 n8n 설치·운영
 
-2026-11-24 · 홈서버에 공용 n8n 설치 · 최초 관리자 등록 대기
+홈서버 공용 n8n 2.48.8 · 소유자 로그인, VPN HTTPS, Kuma 감시 확인
 
 연결 문서: [이 프로젝트](01-project.md) · [데스크톱](02-desktop.md)
 
@@ -50,7 +50,7 @@ Compose의 이미지는 다이제스트로 고정했다. n8n용 DB, 네트워크
 
 ### 최초 관리 접속
 
-로컬 터미널에서 SSH 터널을 열고 브라우저로 `http://localhost:5678`에 접속한다. 최초 화면에서 소유자 계정을 직접 등록한다.
+로컬 터미널에서 SSH 터널을 열고 브라우저로 `http://localhost:5678`에 접속한다. 이미 등록된 소유자는 VPN HTTPS 주소에서 로그인한다.
 
 ```powershell
 ssh -N -o ExitOnForwardFailure=yes -L localhost:5678:127.0.0.1:5678 my-server
@@ -63,6 +63,14 @@ ssh -N -o ExitOnForwardFailure=yes -L localhost:5678:127.0.0.1:5678 my-server
 서버와 SSH 터널에서 `/healthz/readiness`의 HTTP 200을 확인했다. 같은 터널에서 관리 화면과 최초 소유자 등록 가능 상태를 확인했다. 비활성 `n8n setup check` 워크플로우는 Manual Trigger와 Edit Fields로 합성 값만 만들며, 두 컨테이너의 재시작 전후에 같은 값을 반환했다. 성공·실패·수동 실행의 저장을 끄도록 설정했으며, 설치에 사용한 CLI 실행 2건은 DB에 남았다. 웹에서 수동 실행·실패·pin data 보관 동작과 Kuma 등록은 후속 확인 대상이다.
 
 일시 중지하려면 홈서버의 `/srv/ops/n8n`에서 `docker compose stop`을 실행한다. `docker compose up -d --wait`로 기존 영속 볼륨을 사용해 다시 시작할 수 있다.
+
+### 운영 준비 상태
+
+- [n8n HTTPS](https://chanserver.tail4b62d3.ts.net:8444/)는 Tailscale IPv4에만 바인딩한다. n8n 자체는 여전히 서버 루프백의 `127.0.0.1:5678`에서 응답한다. Tailscale의 공개 인증서 승인 대신 기존 CallOps 사설 CA로 게이트웨이 인증서를 발급했다. CA를 신뢰하는 클라이언트에서 편집기·callback 주소와 소유자 로그인을 확인했다. 게이트웨이 Compose 및 설정은 `~/.config/callops-vpn-gateway`에 있으며 현재 서버 인증서는 2027년 6월 1일까지 유효하다.
+- 소유자 등록에 사용한 자격증명은 서버의 `/srv/ops/n8n/owner-login.json`에 0600으로 보관한다. HTTPS 접근이 어려우면 VPN SSH 터널로 readiness와 설정을 진단한다. n8n 암호화 키는 기존 보호된 `/srv/ops/n8n/.env`에 있으며 서버 외부 별도 보관은 확인하지 않았다.
+- n8n은 성공·실패·수동 실행·진행 데이터 저장을 끄고 폐기 가능한 이력을 168시간 또는 최대 1,000건 기준으로 정리한다. 격리 환경에서 기한이 지난 합성 실행은 삭제됐고 pin data는 워크플로우에 남았다. 운영 웹 수동 실행에서도 실행 상태 행은 남았으며 합성 전사·연락처·토큰 검사는 [CallOps 체크리스트](progress-checklist.md#공용-n8n과-callops-알림-완료-체크리스트)에 기록했다. [n8n 실행 설정](https://docs.n8n.io/hosting/configuration/environment-variables/executions/)
+- [Kuma n8n readiness](http://chanserver.tail4b62d3.ts.net:8082/dashboard/3)는 전용 Docker 네트워크에서 `http://n8n-readiness:5678/healthz/readiness`를 20초 간격으로 확인한다. n8n을 중단했다 복구해 DOWN과 UP heartbeat를 모두 확인했다. Kuma의 기존 SQLite·Compose는 변경 전에 백업했고 관리자 계정과 기존 알림 연결은 유지한다.
+- CallOps 알림은 운영 수동·예약 시험을 마쳤다. 웹에서 직접 확인하기로 결정한 뒤 CallOps 워크플로우와 전용 ntfy를 중지했다. [CallOps 체크리스트](progress-checklist.md#공용-n8n과-callops-알림-완료-체크리스트)
 
 ## 3. S0 — n8n 설치 전 조사
 
@@ -195,7 +203,7 @@ n8n 자체 장애 감지는 가능하면 기존 Kuma에서 확인한다. 외부 
 - [x] S0: 기존 서비스·경로·포트·가용 자원 확인.
 - [x] S1: n8n·시스템 DB 설치 및 재시작 뒤 워크플로우 실행 확인.
 - [ ] S2: 관리자 인증·VPN/HTTPS·암호화 키 보관 확인.
-- [ ] S3: 공통 이력 정책·가짜 워크플로우 시험·프로젝트 인계 정보 작성.
-- [ ] S4: 상태 확인·업데이트·복구 절차 확인.
+- [x] S3: 공통 이력 정책·합성 워크플로우 시험·프로젝트 인계 정보 작성.
+- [x] S4: Kuma readiness 등록과 n8n 중단·복구 확인.
 
 공용 n8n의 완료 기준은 특정 프로젝트의 존재와 관계없이 안전하게 워크플로우를 실행할 기반이 준비된 것이다. CallOps 알림·Calendar 연결과 그 시험은 프로젝트 문서로 이어진다.

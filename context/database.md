@@ -15,6 +15,7 @@
 | 일정 | `schedules`에 직접 입력과 통화 기반 일정을 저장한다. `schedule_candidates`, `schedule_approvals`가 후보와 승인 버전을 연결한다. `calendar_deliveries`, `mock_calendar_events`는 모의 전송 및 동기화 상태를 저장한다. [007](../migrations/007_schedule_model.sql) · [012](../migrations/012_mock_calendar_sync.sql) |
 | 할 일 | `tasks`는 직접 입력과 통화에서 승인한 항목을 저장한다. `task_candidates`는 녹음과 전사 근거 및 연결된 할 일을 추적한다. [009](../migrations/009_manual_tasks.sql) · [010](../migrations/010_call_task_candidates.sql) |
 | RAG | `rag_chunks`는 산출물·위치별 발췌와 1024차원 벡터를 저장한다. `rag_questions`는 질문과 근거·결과 기한을, `rag_schedule`은 워커별 질문 처리 순서를 위한 상태를 저장한다. 부분 고유 인덱스가 녹음 처리, 임베딩 배치, 질문 단계의 중복을 제어한다. [013](../migrations/013_call_rag.sql) |
+| 분류·검토 알림 | `notification_deliveries`는 통화와 알림 종류마다 전송 상태·시도 ID·재시도 기한을 하나씩 기록한다. [014](../migrations/014_notifications.sql) |
 
 ## 파일과 보관 상태
 

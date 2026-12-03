@@ -18,6 +18,7 @@ from .calls.service import Service
 from .common import Conflict, utcnow
 from .config import ConfigurationError
 from .db import readiness
+from .notifications import routes as notification_routes
 from .processing.queue import Queue
 from .processing.rag import Rag
 from .processing.routes import routes as worker_routes
@@ -63,7 +64,7 @@ def unavailable(request, error):
 
 
 def create_app(settings, *, secret=None, owner=None, password_hash=None, workers=None, clock=utcnow,
-               real_worker=None, allowed_hosts=('localhost', '127.0.0.1'), rag_enabled=None):
+               real_worker=None, notification_token=None, allowed_hosts=('localhost', '127.0.0.1'), rag_enabled=None):
     secret = secret or os.environ.get('CALLOPS_SESSION_SECRET', '')
     owner = owner or os.environ.get('CALLOPS_OWNER', '')
     password_hash = password_hash or os.environ.get('CALLOPS_PASSWORD_HASH', '')
@@ -83,6 +84,11 @@ def create_app(settings, *, secret=None, owner=None, password_hash=None, workers
     except (ValueError, TypeError):
         raise ConfigurationError('Invalid password hash') from None
 
+    notification_token = os.environ.get('CALLOPS_NOTIFICATION_TOKEN', '') if notification_token is None else notification_token
+    if notification_token and (len(notification_token) < 32 or notification_token.startswith('REPLACE_')
+                               or notification_token in (*workers.values(), secret)):
+        raise ConfigurationError('A distinct notification token of at least 32 characters is required')
+
     readiness(settings)
     service = Service(settings, clock)
     service.recover()
@@ -90,14 +96,15 @@ def create_app(settings, *, secret=None, owner=None, password_hash=None, workers
     queue = Queue(service, real_worker=real_worker, rag=rag)
     app = Starlette(
         routes=auth.routes(service, owner, password_hash) + call_routes(service)
-        + worker_routes(queue) + search_routes(service, rag) + schedule_routes(service, owner) + task_routes(service),
+        + worker_routes(queue) + search_routes(service, rag) + schedule_routes(service, owner) + task_routes(service)
+        + notification_routes(service),
         middleware=[
             Middleware(security_headers),
             Middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts),
             Middleware(BodyLimits),
             Middleware(SessionMiddleware, secret_key=secret, max_age=int(auth.SESSION_AGE.total_seconds()),
                        https_only=True, same_site='strict'),
-            Middleware(auth.authenticate, service=service, workers=workers),
+            Middleware(auth.authenticate, service=service, workers=workers, notification_token=notification_token),
         ],
         exception_handlers={Conflict: conflict, psycopg.Error: unavailable, OSError: unavailable},
     )

@@ -127,6 +127,53 @@ services:
           wait "$$!"
         done
 
+  receive:
+    <<: *runtime
+    profiles: [sftp]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${CALLOPS_CONFIG_DIR:?}/db.crt:/tls/db.crt:ro
+      - ${CALLOPS_DATA_DIR:?}:/data
+    command:
+      - /bin/sh
+      - -c
+      - |
+        trap 'exit 0' TERM INT
+        while :; do
+          python scripts/manage.py receive
+          sleep 15 &
+          wait "$$!"
+        done
+
+  sftp:
+    image: ghcr.io/drakkan/sftpgo:v2.7.6@sha256:1edd28d80de2a008863fbfc58c8ff7db47b1b410bae48d4e6076192337809b11
+    profiles: [sftp]
+    restart: unless-stopped
+    network_mode: host
+    security_opt: [no-new-privileges:true]
+    env_file:
+      - path: ${CALLOPS_CONFIG_DIR:?}/sftp.env
+        format: raw
+        required: false
+    environment:
+      SFTPGO_COMMON__UPLOAD_MODE: '1'
+      SFTPGO_COMMON__DEFENDER__ENABLED: 'true'
+      SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: 'true'
+      SFTPGO_DATA_PROVIDER__TRACK_QUOTA: '1'
+      SFTPGO_HTTPD__BINDINGS__0__ADDRESS: 127.0.0.1
+      SFTPGO_HTTPD__BINDINGS__0__PORT: '18085'
+      SFTPGO_HTTPD__BINDINGS__0__ENABLE_WEB_CLIENT: 'false'
+      SFTPGO_SFTPD__BINDINGS__0__ADDRESS: ${CALLOPS_VPN_IP:?}
+      SFTPGO_SFTPD__BINDINGS__0__PORT: '2222'
+      SFTPGO_SFTPD__ENABLED_SSH_COMMANDS: 'pwd'
+    volumes:
+      - ${CALLOPS_CONFIG_DIR:?}/sftpgo:/var/lib/sftpgo
+      - ${CALLOPS_DATA_DIR:?}/sftp-drop:/drop
+    logging:
+      driver: none
+
 networks:
   proxy-shared:
     external: true

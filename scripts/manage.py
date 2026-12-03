@@ -15,7 +15,7 @@ from callops.common import Conflict
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "migrate", "ingest", "maintain", "serve"])
+    parser.add_argument("command", choices=["check", "migrate", "ingest", "receive", "maintain", "serve"])
     parser.add_argument('--name', help='Completed file leaf name inside sync-inbox')
     parser.add_argument('--sha256', help='Checksum provided by the completed-transfer producer')
     parser.add_argument('--cert', type=Path, help='Local HTTPS certificate for the review UI')
@@ -44,6 +44,11 @@ def main():
                 if not args.name or not args.sha256:
                     parser.error('ingest requires --name and producer --sha256')
                 print('Accepted recording:', service.ingest(args.name, args.sha256))
+            elif args.command == 'receive':
+                from callops.calls.receive import receive_completed
+                accepted, rejected = receive_completed(service)
+                if accepted or rejected:
+                    print(f'Completed transfers accepted: {accepted}; rejected: {rejected}')
             else:
                 from callops.processing.queue import Queue
                 service.recover()
