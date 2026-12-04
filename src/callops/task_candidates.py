@@ -37,7 +37,12 @@ def store_task_candidates(conn, job, expires_at, candidates):
 ACTIVE_CANDIDATES = '''SELECT c.*,j.pipeline_version FROM callops.task_candidates c
     JOIN callops.jobs j ON j.id=c.analysis_job_id
     JOIN callops.artifacts f ON f.id=c.transcript_id
-    WHERE c.recording_id=%s AND c.expires_at>%s AND f.expires_at>%s AND f.available'''
+    WHERE c.recording_id=%s AND c.expires_at>%s AND f.expires_at>%s AND f.available
+    AND (c.status<>'PENDING' OR NOT EXISTS (
+        SELECT 1 FROM callops.jobs newer WHERE newer.recording_id=c.recording_id AND newer.stage='ANALYSIS'
+        AND newer.input_artifact_id=c.transcript_id AND newer.pipeline_version>j.pipeline_version
+        AND newer.status='SUCCEEDED'
+    ))'''
 
 
 def require_task_review(recording):

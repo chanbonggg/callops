@@ -285,6 +285,7 @@ html { scroll-padding-bottom: 76px; }
 .callops-page .card { grid-template-columns: minmax(0, 1fr); }
 .call-detail { gap: 9px; padding-block: 10px; }
 .call-detail .card { padding-block: 11px; }
+.call-results { display: grid; grid-template-columns: minmax(0, 1fr); gap: inherit; }
 .call-filter-actions > a { flex: 0 0 auto; }
 .call-heading { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
 .call-heading h2 { min-width: 0; }
@@ -292,6 +293,7 @@ html { scroll-padding-bottom: 76px; }
 .processing-stage { display: grid; gap: 6px; }
 .processing-stage + .processing-stage { border-top: 1px solid var(--line); padding-top: 8px; }
 .processing-stage h3 { margin: 0; font-size: 14px; }
+.processing-stage .processing-active { background: var(--brand); color: white; }
 .date-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .date-range input[type="date"] { padding-inline: 8px; font-size: 14px; }
 .search-modes > a { min-width: 0; text-align: center; }

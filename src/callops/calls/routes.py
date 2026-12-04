@@ -28,19 +28,26 @@ METADATA_ERRORS = {
 PROCESSING_STATUS = {
     'WAITING_FOR_WORKER': '워커 대기',
     'WAITING_FOR_FILE': '입력 파일 대기',
-    'PREPARING': '처리 중',
-    'RUNNING': '처리 중',
-    'UPLOADING': '처리 중',
+    'PREPARING': '입력 준비 중',
+    'RUNNING': '진행 중',
+    'UPLOADING': '결과 저장 중',
     'RETRY_WAIT': '자동 재시도 대기',
     'SUCCEEDED': '완료',
     'FAILED_MANUAL': '최종 실패',
     'CANCEL_REQUESTED': '취소 중',
     'CANCELLED': '취소됨',
 }
+PROCESSING_PENDING = {
+    'WAITING_FOR_WORKER', 'WAITING_FOR_FILE', 'PREPARING', 'RUNNING', 'UPLOADING', 'RETRY_WAIT', 'CANCEL_REQUESTED',
+}
 RETRY_ERRORS = {
     'RETRY_STATE_CHANGED': '처리 상태가 바뀌었습니다. 아래에서 현재 상태를 확인하세요.',
     'INPUT_EXPIRED': '입력 보관 기한이 지나 다시 시도할 수 없습니다.',
     'INPUT_MISSING': '보관 중인 입력을 찾을 수 없어 다시 시도할 수 없습니다.',
+}
+CALL_TIME_ERRORS = METADATA_ERRORS | RETRY_ERRORS | {
+    'CALL_TIME_ANALYSIS_RUNNING': '지금 진행 중인 분석이 끝나면 통화 시각을 저장해 주세요.',
+    'METADATA_LOCKED': '이미 확인한 통화 시각은 변경할 수 없습니다.',
 }
 
 
@@ -74,23 +81,46 @@ def routes(service, queue):
             return detail(request, form=form, error=error)
         return RedirectResponse(f'/recordings/{recording_id}', status_code=302)
 
+    def confirm_call_time(request):
+        recording_id, form = request.path_params['recording_id'], request.state.form
+        try:
+            queue.confirm_recording_call_time(recording_id, form.get('call_started_at'))
+        except Conflict as exc:
+            message = CALL_TIME_ERRORS.get(str(exc))
+            if message is None:
+                raise
+            return detail(request, form=form, error=message)
+        return RedirectResponse(f'/recordings/{recording_id}', status_code=303)
+
     def detail(request, *, form=None, error=None, retry_error=None):
         recording_id, pinned = request.path_params['recording_id'], request.path_params.get('artifact_id')
+        # Read status first so a completed snapshot can include its published results.
+        processing = {} if pinned else queue.recording_status(recording_id)
+        processing_state = digest('|'.join(
+            f"{job['id']}:{job['status']}:{job['input_error'] or ''}" for job in processing.values()
+        ).encode())
+        if not pinned and request.method == 'GET' and 'processing_state' in request.query_params:
+            if not processing:
+                raise HTTPException(404)
+            if request.query_params['processing_state'] == processing_state:
+                return Response(status_code=204)
+
         row, artifact, result = service.transcript(recording_id, pinned, include_summary=not pinned)
         audio_available = not audio_expired(row, service.clock()) and service.audio_path(row).is_file()
         candidates = []
         if result and not pinned:
             _, candidates = review_candidates(service, recording_id)
             candidates = [candidate for candidate in candidates if candidate['transcript_id'] == artifact['id']]
-        processing = None
-        if not pinned and row['classification_status'] == 'BUSINESS_APPROVED':
-            processing = queue.recording_status(recording_id)
+        if pinned or row['classification_status'] != 'BUSINESS_APPROVED':
+            processing = None
         return TEMPLATES.TemplateResponse(request, 'detail.html', {
             'row': row, 'artifact': artifact, 'result': result, 'audio_available': audio_available,
             'transcript_warnings': TRANSCRIPT_WARNINGS,
             'call_timezone': CALL_TIMEZONE, 'csrf': request.state.login['csrf'], 'active_nav': 'calls',
             'pinned': pinned, 'form': form, 'error': error, 'candidates': candidates,
             'processing': processing, 'processing_status': PROCESSING_STATUS, 'retry_error': retry_error,
+            'processing_state': processing_state,
+            'processing_pending': processing and any(job['status'] in PROCESSING_PENDING for job in processing.values()),
         }, status_code=409 if error or retry_error else 200)
 
     def retry_processing(request):
@@ -145,8 +175,18 @@ def routes(service, queue):
         return Response(data, media_type=kind)
 
     def classify(request):
-        recording_id, decision = request.path_params['recording_id'], request.state.form.get('decision')
-        service.classify(recording_id, decision)
+        recording_id, form = request.path_params['recording_id'], request.state.form
+        decision = form.get('decision')
+        metadata = None
+        if {'counterparty', 'call_started_at'} <= form.keys():
+            metadata = form['counterparty'], form['call_started_at']
+        try:
+            service.classify(recording_id, decision, metadata=metadata)
+        except Conflict as exc:
+            message = METADATA_ERRORS.get(str(exc))
+            if message is None:
+                raise
+            return detail(request, form=form, error=message)
         location = f'/recordings/{recording_id}' if decision == 'BUSINESS_APPROVED' else '/'
         return RedirectResponse(location, status_code=302)
 
@@ -175,6 +215,7 @@ def routes(service, queue):
     return [
         Route('/', index),
         Route('/recordings/{recording_id:uuid}/metadata', metadata, methods=['POST']),
+        Route('/recordings/{recording_id:uuid}/call-time', confirm_call_time, methods=['POST']),
         Route('/recordings/{recording_id:uuid}', detail),
         Route('/recordings/{recording_id:uuid}/retry/{job_id:uuid}', retry_processing, methods=['POST']),
         Route('/recordings/{recording_id:uuid}/task-candidates', task_candidates, methods=['GET', 'POST']),

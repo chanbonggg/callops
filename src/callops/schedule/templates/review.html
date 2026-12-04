@@ -46,6 +46,9 @@
       {% if candidate.time_hint and (editing or candidate.status == 'NEEDS_CONFIRMATION') %}
         <p class="hint">분석 시각 표현 · {{ candidate.time_hint }}</p>
       {% endif %}
+      {% if candidate.status == 'NEEDS_CONFIRMATION' and not candidate.start_at and not recording.call_time_trusted %}
+        <a href="{{ recording_url }}#call-time">실제 통화 시각 확인</a>
+      {% endif %}
       {% for segment in candidate.segment_ids %}
         <a class="button secondary" href="{{ recording_url }}/transcripts/{{ candidate.transcript_id }}#segment-{{ segment }}">전사 근거 보기{% if candidate.segment_ids|length > 1 %} · 구간 {{ segment }}{% endif %}</a>
       {% endfor %}

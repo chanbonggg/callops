@@ -37,6 +37,22 @@ class RecordingMetadataTests(ProductCase):
         self.assertEqual(approved.headers['location'], detail_url)
         self.assertNotIn(f'action="{detail_url}/metadata"', self.http('GET', detail_url).text)
 
+    def test_work_approval_saves_call_time_from_the_same_form(self):
+        recording = self.ingest()
+        csrf = self.login()
+        path = f'/recordings/{recording}/classify'
+        form = {'csrf': csrf, 'decision': 'BUSINESS_APPROVED', 'counterparty': '가상 거래처',
+                'call_started_at': '2029-12-31T23:30'}
+        invalid = self.http('POST', path, data=form | {'call_started_at': '2029-02-30T23:30'})
+        self.assertEqual(invalid.status_code, 409)
+        self.assertEqual(self.row(recording)['classification_status'], 'PENDING')
+        self.assertEqual(self.jobs(recording), [])
+        self.assertEqual(self.http('POST', path, data=form).status_code, 302)
+        self.assertTrue(self.row(recording)['call_time_trusted'])
+        self.assertEqual(self.row(recording)['call_started_at'], datetime(2029, 12, 31, 14, 30, tzinfo=timezone.utc))
+        self.assertEqual(self.row(recording)['counterparty'], '가상 거래처')
+        self.assertEqual(len(self.jobs(recording)), 1)
+
     def test_empty_metadata_and_invalid_values_preserve_existing_information(self):
         recording = self.ingest()
         csrf = self.login()

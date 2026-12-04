@@ -40,6 +40,18 @@ def counterparty_name(value):
     return value.strip() or None
 
 
+def parse_call_time(value):
+    if not value:
+        return None
+    try:
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?', value):
+            raise ValueError
+        local = datetime.fromisoformat(value)
+        return local.replace(tzinfo=CALL_TIMEZONE).astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        raise Conflict('INVALID_CALL_TIME') from None
+
+
 def recording_filters(counterparty, from_date, to_date):
     name = counterparty_name(counterparty)
     try:
@@ -116,24 +128,19 @@ class Service:
 
     def update_metadata(self, recording_id, counterparty, call_started_at):
         name = counterparty_name(counterparty)
-        started = None
-        if call_started_at:
-            try:
-                if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?', call_started_at):
-                    raise ValueError
-                local = datetime.fromisoformat(call_started_at)
-                started = local.replace(tzinfo=CALL_TIMEZONE).astimezone(timezone.utc)
-            except (TypeError, ValueError, OverflowError):
-                raise Conflict('INVALID_CALL_TIME') from None
+        started = parse_call_time(call_started_at)
         with self.transaction() as conn:
             row = self.recording(conn, recording_id)
             if (row['classification_status'] not in ('PENDING', 'DEFERRED')
                     or row['deletion_state'] != 'NONE' or row['expires_at'] <= self.clock()):
                 raise Conflict('METADATA_LOCKED')
-            conn.execute('''UPDATE callops.recordings
-                SET counterparty=%s,call_started_at=%s,call_time_source=%s,call_time_trusted=%s
-                WHERE id=%s''', (name, started, 'USER_CONFIRMED' if started else None,
-                                  started is not None, row['id']))
+            self.save_metadata(conn, row['id'], name, started)
+
+    @staticmethod
+    def save_metadata(conn, recording_id, counterparty, started):
+        conn.execute('''UPDATE callops.recordings
+            SET counterparty=%s,call_started_at=%s,call_time_source=%s,call_time_trusted=%s WHERE id=%s''',
+            (counterparty, started, 'USER_CONFIRMED' if started else None, started is not None, recording_id))
 
     def list_recordings(self, counterparty='', from_date='', to_date=''):
         clauses, values = recording_filters(counterparty, from_date, to_date)
@@ -302,9 +309,11 @@ class Service:
         self.maintain()
         return str(row['id'])
 
-    def classify(self, recording_id, decision):
+    def classify(self, recording_id, decision, *, metadata=None):
         if decision not in ('BUSINESS_APPROVED', 'PRIVATE_EXCLUDED', 'DEFERRED'):
             raise Conflict('INVALID_DECISION')
+        if metadata is not None and decision == 'BUSINESS_APPROVED':
+            metadata = counterparty_name(metadata[0]), parse_call_time(metadata[1])
         self.maintain()
         with self.transaction() as conn:
             row = self.recording(conn, recording_id)
@@ -319,6 +328,8 @@ class Service:
                     raise Conflict('INPUT_EXPIRED')
                 if not self.audio_path(row).is_file():
                     raise Conflict('INPUT_MISSING')
+                if metadata is not None and row['classification_status'] != 'BUSINESS_APPROVED':
+                    self.save_metadata(conn, row['id'], *metadata)
             conn.execute('UPDATE callops.recordings SET classification_status=%s WHERE id=%s', (decision, row['id']))
             conn.execute('INSERT INTO callops.classification_events VALUES (%s,%s,%s,%s)',
                          (uuid4(), row['id'], decision, now))

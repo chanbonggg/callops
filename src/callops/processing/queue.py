@@ -5,7 +5,7 @@ import os
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from ..calls.service import audio_expired, audio_expires_at
+from ..calls.service import audio_expired, audio_expires_at, parse_call_time
 from ..common import Conflict, digest, identifier, valid_hash
 from ..schedule.service import store_candidates, validated_events
 from ..task_candidates import store_task_candidates, validated_tasks
@@ -91,14 +91,36 @@ class Queue:
             if not job or job['status'] != 'FAILED_MANUAL':
                 raise Conflict('RETRY_STATE_CHANGED')
             self.check_retry_input(conn, job, recording)
-            # A new version keeps prior results and candidate approvals tied to their original jobs.
-            conn.execute("""INSERT INTO callops.jobs (id,recording_id,stage,input_artifact_id,pipeline_version,retry_at)
-                SELECT %s,%s,%s,%s,MAX(pipeline_version)+1,%s FROM callops.jobs
-                WHERE recording_id=%s AND stage IN ('STT','ANALYSIS')""",
-                (uuid4(), recording['id'], job['stage'], job.get('input_artifact_id'), self.service.clock(),
-                 recording['id']))
+            self.enqueue_recording_retry(conn, recording['id'], job)
             conn.execute("""UPDATE callops.attempts SET cleanup_requested=true
                 WHERE job_id=%s AND NOT cleaned AND NOT cleanup_requested""", (job['id'],))
+
+    def enqueue_recording_retry(self, conn, recording_id, job):
+        # A new version keeps prior results and candidate approvals tied to their original jobs.
+        conn.execute("""INSERT INTO callops.jobs (id,recording_id,stage,input_artifact_id,pipeline_version,retry_at)
+            SELECT %s,%s,%s,%s,MAX(pipeline_version)+1,%s FROM callops.jobs
+            WHERE recording_id=%s AND stage IN ('STT','ANALYSIS')""",
+            (uuid4(), recording_id, job['stage'], job.get('input_artifact_id'), self.service.clock(), recording_id))
+
+    def confirm_recording_call_time(self, recording_id, value):
+        started = parse_call_time(value)
+        if started is None:
+            raise Conflict('INVALID_CALL_TIME')
+        with self.service.transaction() as conn:
+            recording = self.service.recording(conn, recording_id)
+            if recording['classification_status'] != 'BUSINESS_APPROVED' or recording['deletion_state'] != 'NONE':
+                raise Conflict('RECORDING_UNAVAILABLE')
+            if recording['call_time_trusted']:
+                if recording['call_started_at'] != started:
+                    raise Conflict('METADATA_LOCKED')
+                return
+            _, analysis = self.current_recording_jobs(conn, recording['id'])
+            if analysis and analysis['status'] in ('PREPARING', 'RUNNING', 'UPLOADING', 'CANCEL_REQUESTED'):
+                raise Conflict('CALL_TIME_ANALYSIS_RUNNING')
+            if analysis and analysis['status'] in ('SUCCEEDED', 'FAILED_MANUAL', 'CANCELLED'):
+                self.check_retry_input(conn, analysis, recording)
+                self.enqueue_recording_retry(conn, recording['id'], analysis)
+            self.service.save_metadata(conn, recording['id'], recording['counterparty'], started)
 
     def reap(self):
         # Apply input expiry and lease timeouts at the same cutoff.

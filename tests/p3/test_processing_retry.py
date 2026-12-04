@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import re
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
@@ -40,6 +41,96 @@ class ProcessingRetryTests(ProductCase):
                 check_retry_wait(job)
             self.advance(minutes=delay)
         return job
+
+    def test_processing_poll_follows_worker_and_stops_after_analysis(self):
+        recording = self.ingest()
+        path = f'/recordings/{recording}'
+        self.assertEqual(self.http('GET', path, params={'processing_state': ''}).status_code, 401)
+        self.login()
+        self.assertNotIn('data-processing-pending', self.page(recording))
+        self.service.classify(recording, 'BUSINESS_APPROVED')
+        page = self.page(recording)
+        state = re.search(r'data-processing-state="([^"]+)"', page)[1]
+        self.assertIn('워커 대기', page)
+        self.assertIn('data-processing-pending', page)
+        self.assertIn('/task-assets/call-processing.js', page)
+
+        def assert_refresh(label, pending=True):
+            nonlocal state
+            response = self.http('GET', path, params={'processing_state': state})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(label, response.text)
+            self.assertEqual('data-processing-pending' in response.text, pending)
+            state = re.search(r'data-processing-state="([^"]+)"', response.text)[1]
+            unchanged = self.http('GET', path, params={'processing_state': state})
+            self.assertEqual((unchanged.status_code, unchanged.content), (204, b''))
+
+        def run_with_progress(method, worker_path, **kwargs):
+            response = self.http(method, worker_path, **kwargs)
+            stage_labels = {'claim': '입력 준비 중', 'start': '진행 중', 'prepared': '결과 저장 중'}
+            action = worker_path.rsplit('/', 1)[-1]
+            if action in stage_labels:
+                assert_refresh(stage_labels[action])
+            return response
+
+        worker = FakeWorker(run_with_progress, self.tokens['one'], Path(self.temp.name) / 'worker', lambda: self.now)
+        worker.once(transcript_text='가상 전사 갱신')
+        assert_refresh('가상 전사 갱신')
+        worker.once(summary={'text': '가상 분석 갱신', 'segment_ids': [1]}, events=[EVENT])
+        assert_refresh('가상 분석 갱신', pending=False)
+        self.assertIn(EVENT['title'], self.page(recording))
+        self.service.classify(recording, 'PRIVATE_EXCLUDED')
+        self.assertEqual(self.http('GET', path, params={'processing_state': state}).status_code, 404)
+
+    def test_confirm_missing_call_time_reanalyzes_same_transcript(self):
+        recording = self.approved_recording()
+        csrf = self.login()
+        path = f'/recordings/{recording}/call-time'
+        self.assertIn(f'action="{path}"', self.page(recording))
+        worker = self.worker()
+        transcript = worker.once()['artifact_id']
+        pending = EVENT | {'title': '날짜가 비어 있는 가상 회의', 'start': None, 'end': None,
+                           'time_hint': '1월 3일 오후 2시부터 3시까지'}
+        worker.once(events=[pending, EVENT], tasks=[TASK])
+        base = f'/recordings/{recording}'
+        with self.service.transaction() as conn:
+            approved = conn.execute('SELECT id FROM callops.schedule_candidates WHERE recording_id=%s AND title=%s',
+                                    (recording, EVENT['title'])).fetchone()['id']
+        self.assertEqual(self.http('POST', f'{base}/schedule/{approved}',
+                                   data={'csrf': csrf, 'action': 'approve', 'revision': '1'}).status_code, 303)
+        self.assertIn(pending['time_hint'], self.page(recording))
+
+        form = {'csrf': csrf, 'call_started_at': '2030-01-01T09:00'}
+        self.assertEqual(self.http('POST', path, data=form | {'csrf': ''}).status_code, 403)
+        self.assertEqual(self.http('POST', path, data=form | {'call_started_at': ''}).status_code, 409)
+        self.assertFalse(self.row(recording)['call_time_trusted'])
+        for _ in range(2):
+            self.assertEqual(self.http('POST', path, data=form).status_code, 303)
+        self.assertEqual(self.http('POST', path, data=form | {'call_started_at': '2030-01-02T09:00'}).status_code, 409)
+        jobs = self.jobs(recording)
+        self.assertEqual(sum(job['stage'] == 'STT' for job in jobs), 1)
+        self.assertEqual(sum(job['stage'] == 'ANALYSIS' for job in jobs), 2)
+
+        def transport(method, worker_path, **kwargs):
+            response = self.http(method, worker_path, **kwargs)
+            if worker_path == '/worker/claim':
+                claim = response.json()
+                self.assertTrue(claim['call_time_trusted'])
+                self.assertEqual(claim['call_started_at'], '2030-01-01T00:00:00+00:00')
+                self.assertEqual(claim['input_artifact_id'], transcript)
+            return response
+
+        dated = EVENT | {'title': '날짜를 확인한 가상 회의'}
+        worker = FakeWorker(transport, self.tokens['one'], Path(self.temp.name) / 'worker', lambda: self.now)
+        self.assertTrue(worker.once(events=[dated], tasks=[TASK])['accepted'])
+        review = self.http('GET', base + '/schedule').text
+        self.assertIn(dated['title'], review)
+        self.assertIn('2030-01-03 14:00', review)
+        self.assertNotIn(pending['title'], review)
+        self.assertIn(f'id="candidate-{approved}"', review)
+        self.assertIn('승인됨', review)
+        tasks = self.http('GET', base + '/task-candidates').text
+        self.assertEqual(tasks.count(f"<h2>{TASK['title']}</h2>"), 1)
 
     def test_analysis_retry_reuses_transcript_and_keeps_evidence(self):
         recording = self.approved_recording()
@@ -101,7 +192,7 @@ class ProcessingRetryTests(ProductCase):
         recording = self.approved_recording()
         csrf = self.login()
         claim = self.api('claim').json()
-        self.assertIn('처리 중', self.page(recording))
+        self.assertIn('입력 준비 중', self.page(recording))
         self.assertEqual(self.api('failed', claim, json={'code': 'MODEL_ERROR'}).status_code, 200)
         self.worker().clean()
         self.advance(minutes=1)

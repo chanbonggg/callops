@@ -7,6 +7,7 @@
 {% block title %}{{ '전사 근거' if pinned else '통화 상세' }}{% endblock %}
 {% block head %}
 {% if audio_available and not pinned %}<script defer src="/task-assets/call-audio.js"></script>{% endif %}
+{% if processing_pending %}<script defer src="/task-assets/call-processing.js"></script>{% endif %}
 {% endblock %}
 {% block content %}
 <a class="button secondary standalone" href="{{ recording_url if pinned else '/' }}">‹ {{ '통화 상세' if pinned else '통화 목록' }}</a>
@@ -32,7 +33,9 @@
 {% endif %}
 
 {% if processing is not none %}
-<section class="card" id="processing" aria-labelledby="processing-title">
+<section class="card" id="processing" aria-labelledby="processing-title" aria-live="polite"
+         data-processing-state="{{ processing_state }}"
+         {% if processing_pending %}data-processing-url="{{ recording_url }}" data-processing-pending{% endif %}>
   <h2 id="processing-title">처리 상태</h2>
   {% if retry_error %}<p class="error" role="alert">{{ retry_error }}</p>{% endif %}
   {% for stage, title, input_name in [('STT', '전사', '원음'), ('ANALYSIS', '분석', '전사')] %}
@@ -40,7 +43,7 @@
   <div class="processing-stage">
     <div class="call-heading">
       <h3>{{ title }}</h3>
-      <span class="count">
+      <span class="count{% if job and job.status in ('PREPARING', 'RUNNING', 'UPLOADING') %} processing-active{% endif %}">
         {%- if job %}{{ processing_status[job.status] }}
         {%- elif stage == 'ANALYSIS' and processing.get('STT') and processing.STT.status not in ('SUCCEEDED', 'CANCELLED') %}전사 완료 후 시작
         {%- else %}작업 없음{% endif %}
@@ -58,7 +61,8 @@
     {% endif %}
   </div>
   {% endfor %}
-  {% if processing.values()|selectattr('status', 'in', ('WAITING_FOR_WORKER', 'WAITING_FOR_FILE', 'PREPARING', 'RUNNING', 'UPLOADING', 'RETRY_WAIT'))|first %}
+  {% if processing_pending %}
+  <p class="hint" data-processing-error hidden>상태를 갱신하지 못했습니다. 연결을 확인하거나 새로고침해 주세요.</p>
   <form method="get" action="{{ recording_url }}">
     <button class="secondary standalone">상태 새로고침</button>
   </form>
@@ -66,8 +70,25 @@
 </section>
 {% endif %}
 
+{% if not pinned and row.classification_status == 'BUSINESS_APPROVED' and not row.call_time_trusted %}
+<form class="card" id="call-time" method="post" action="{{ recording_url }}/call-time">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2>통화 시각 확인</h2>
+  <label>실제 통화 시각 · 한국 시간
+    <input type="datetime-local" step="1" name="call_started_at" required
+           value="{{ form.get('call_started_at', '') if form else '' }}">
+  </label>
+  <p class="hint">연도가 빠진 날짜나 ‘내일’ 같은 표현을 해석할 때 사용합니다.</p>
+  {% if error %}<p role="alert" class="error">{{ error }}</p>{% endif %}
+  <button class="secondary standalone">통화 시각 저장</button>
+</form>
+{% elif error and not editable %}
+<p role="alert" class="error">{{ error }}</p>
+{% endif %}
+
+<div class="call-results" id="processing-results">
 {% if editable %}
-<form class="card" method="post" action="{{ recording_url }}/metadata">
+<form class="card" id="call-metadata" method="post" action="{{ recording_url }}/metadata">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <h2>통화 정보</h2>
   <label>통화 상대 <input name="counterparty" maxlength="100" value="{{ form.get('counterparty', '') if form else (row.counterparty or '') }}"></label>
@@ -82,8 +103,9 @@
 <form class="card" method="post" action="{{ recording_url }}/classify">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <div class="call-heading"><h2>통화 분류</h2><span class="count schedule-pending">{{ '보류' if row.classification_status == 'DEFERRED' else '미분류' }}</span></div>
-  <p class="hint">업무로 지정하면 AI 처리를 승인합니다. 통화 정보는 먼저 저장해 주세요.</p>
-  <button class="primary" name="decision" value="BUSINESS_APPROVED">업무로 지정</button>
+  <p class="hint">업무로 지정하면 입력한 통화 정보를 저장하고 AI 처리를 시작합니다.</p>
+  <button class="primary" form="call-metadata" formaction="{{ recording_url }}/classify"
+          name="decision" value="BUSINESS_APPROVED">업무로 지정</button>
   <div class="actions">
     <button class="secondary" name="decision" value="DEFERRED">보류</button>
     <button class="danger" name="decision" value="PRIVATE_EXCLUDED">사적 통화</button>
@@ -168,7 +190,9 @@
     {% endif %}
   </div>
   {% if candidates %}
-  <p class="hint">{{ candidates[0].title }}{% if candidates[0].start_at %} · {{ call_date(candidates[0].start_at, call_timezone) }}{% endif %}
+  <p class="hint">{{ candidates[0].title }}
+    {%- if candidates[0].start_at %} · {{ call_date(candidates[0].start_at, call_timezone) }}
+    {%- elif candidates[0].time_hint %} · {{ candidates[0].time_hint }}{% endif %}
     {%- if candidates|length > 1 %} 외 {{ candidates|length - 1 }}건{% endif %}</p>
   {% else %}<p class="hint">표시할 일정 후보가 없습니다.</p>{% endif %}
   <a class="button secondary standalone" href="{{ recording_url }}/schedule">일정 후보 검토</a>
@@ -179,6 +203,10 @@
   <a class="button secondary standalone" href="{{ recording_url }}/task-candidates">할 일 후보 검토</a>
 </section>
 {% endif %}
+{% endif %}
+</div>
+
+{% if not pinned and not editable %}
 <details class="hint">
   <summary>통화 분류 관리</summary>
   <form class="fields" method="post" action="{{ recording_url }}/classify">
