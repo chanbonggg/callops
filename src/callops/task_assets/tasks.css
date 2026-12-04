@@ -320,15 +320,33 @@ html { scroll-padding-bottom: 76px; }
 .audio-start { min-height: 30px; gap: 8px; padding: 0 4px; background: transparent; font-weight: 500; }
 .call-detail audio { width: 100%; }
 .call-links { display: flex; flex-wrap: wrap; gap: 8px; }
-.call-segment { display: grid; gap: 8px; min-width: 0; scroll-margin-top: 12px; }
-.call-segment + .call-segment { border-top: 1px solid var(--line); padding-top: 8px; }
+call-transcript { display: grid; gap: 12px; min-width: 0; }
+.speaker-picker { display: grid; gap: 8px; padding-block-end: 12px; border-bottom: 1px solid var(--line); }
+.speaker-picker h3 { margin: 0; font-size: 14px; }
+.speaker-samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.speaker-samples audio { display: block; width: 100%; }
+.speaker-picker button[aria-pressed="true"] { background: var(--soft); border-color: var(--brand); }
+.call-segment {
+  display: grid;
+  gap: 4px;
+  justify-self: start;
+  min-width: 0;
+  max-width: 90%;
+  padding: 9px 12px;
+  border-radius: 4px 13px 13px;
+  background: #f1f4f0;
+  scroll-margin-top: 12px;
+}
+.call-segment.speaker-b { justify-self: end; border-radius: 13px 4px 13px 13px; background: var(--soft); }
+.call-segment.speaker-unknown { justify-self: center; border-radius: 13px; background: var(--canvas); }
 .call-segment h3 { margin: 0; color: var(--brand); font-size: 13px; }
-.call-segment:target { padding: 10px; outline: 1px solid var(--brand); border-radius: 9px; }
+.segment-meta { display: flex; align-items: center; flex-wrap: wrap; column-gap: 10px; color: var(--muted); font-size: 12px; }
+.segment-meta a { display: inline-flex; align-items: center; min-height: 24px; }
+.call-segment:target { outline: 1px solid var(--brand); }
 .target-label { display: none; }
 .call-pinned:has(.call-segment:only-of-type:target) { border-color: var(--brand); }
 .call-pinned:has(.call-segment:only-of-type:target) .default-transcript-label { display: none; }
 .call-pinned:has(.call-segment:only-of-type:target) .target-label { display: inline; }
-.call-pinned .call-segment:only-of-type:target { padding: 0; outline: none; }
 
 .login-header { display: flex; }
 .login-header .wordmark { color: var(--brand); }

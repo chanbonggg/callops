@@ -369,6 +369,8 @@ class TranscriptViewTests(ProductCase):
         page = self.http('GET', '/recordings/' + recording)
         self.assertEqual(page.status_code, 200)
         self.assertIn('가상 상담을 확인합니다.', page.text)
+        self.assertIn('이 통화에는 화자 정보가 없습니다', page.text)
+        self.assertNotIn('data-speaker-picker', page.text)
         self.assertNotIn(f'/transcripts/{artifact}/audio/', page.text)
         self.assertIn('원음을 재생할 수 없습니다.', page.text)
         self.assertEqual(self.http('GET', '/recordings/' + recording + '/audio').status_code, 410)

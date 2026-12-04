@@ -44,6 +44,35 @@ class RealResultOptInTests(RealResultCase):
 class RealResultTests(RealResultCase):
     real_worker = 'one'
 
+    def test_transcript_dialogue_keeps_speaker_order_and_evidence(self):
+        recording = self.ingest()
+        self.service.classify(recording, 'BUSINESS_APPROVED')
+        job = self.api('claim').json()
+        segments = [
+            {'segment_id': 1, 'start': 0.0, 'end': 0.3, 'text': '가상 일정 제안', 'speaker': 'A'},
+            {'segment_id': 2, 'start': 0.3, 'end': 0.6, 'text': '가상 일정 확정', 'speaker': 'B'},
+            {'segment_id': 3, 'start': 0.6, 'end': 0.9, 'text': '화자가 섞인 발언', 'speaker': None},
+        ]
+        data, report = self.prepare(job, segments=segments, warnings=['SPEAKER_UNCERTAIN'],
+                                    model_name='large-v3', language='ko', duration_seconds=2)
+        response = self.upload(job, data, report)
+        self.assertEqual(response.status_code, 200)
+        detail = f'/recordings/{recording}'
+        source = f'{detail}/transcripts/{response.json()["artifact_id"]}'
+        self.login()
+        for path in (detail, source):
+            with self.subTest(path=path):
+                page = self.http('GET', path)
+                self.assertEqual(page.status_code, 200)
+                markers = ['speaker-a" id="segment-1"', 'speaker-b" id="segment-2"',
+                           'speaker-unknown" id="segment-3"']
+                positions = [page.text.index(marker) for marker in markers]
+                self.assertEqual(positions, sorted(positions))
+                self.assertIn('화자 미확인', page.text)
+                self.assertIn(f'src="{source}/audio/1"', page.text)
+                self.assertIn(f'src="{source}/audio/2"', page.text)
+                self.assertIn(f'href="{source}#segment-3"', page.text)
+
     def test_real_silence_is_readable_and_does_not_queue_analysis(self):
         recording = self.ingest()
         self.service.classify(recording, 'BUSINESS_APPROVED')

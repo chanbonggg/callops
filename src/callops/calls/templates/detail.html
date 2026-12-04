@@ -8,6 +8,7 @@
 {% block head %}
 {% if audio_available and not pinned %}<script defer src="/task-assets/call-audio.js"></script>{% endif %}
 {% if processing_pending %}<script defer src="/task-assets/call-processing.js"></script>{% endif %}
+{% if result or processing_pending %}<script defer src="/task-assets/call-transcript.js"></script>{% endif %}
 {% endblock %}
 {% block content %}
 <a class="button secondary standalone" href="{{ recording_url if pinned else '/' }}">‹ {{ '통화 상세' if pinned else '통화 목록' }}</a>
@@ -155,28 +156,65 @@
 {% endif %}
 
 {% if result %}
+{% set segments = result.segments|default([]) %}
+{% set labeled = segments|selectattr('speaker', 'defined')|selectattr('speaker')|list %}
 <section class="card call-transcript{% if pinned %} call-pinned{% endif %}">
   <div class="call-heading">
     <h2>{% if pinned %}<span class="default-transcript-label">전사 구간</span><span class="target-label">선택한 근거</span>{% else %}전사{% endif %}</h2>
     {% if result.synthetic %}<span class="count">합성 전사</span>{% endif %}
   </div>
   {% for warning in result.warnings %}<p class="hint">{{ transcript_warnings[warning] }}</p>{% endfor %}
-  {% if result.schema_version == 2 %}
-    {% for segment in result.segments %}
-    <article class="call-segment" id="segment-{{ segment.segment_id }}" tabindex="-1">
-      <h3>{{ timecode(segment.start) }}–{{ timecode(segment.end) }}{% if segment.speaker %} · 화자 {{ segment.speaker }}{% endif %}</h3>
-      <p>“{{ segment.text }}”</p>
-      <div class="call-links">
-        {% if audio_available and segment.start < segment.end %}
-        <a class="button secondary" href="{{ source }}/audio/{{ segment.segment_id }}">구간 원음 재생</a>
+  <call-transcript data-artifact="{{ artifact.id }}">
+  {% if labeled %}
+  <div class="speaker-picker" data-speaker-picker hidden>
+    <h3>내 목소리 확인</h3>
+    {% if audio_available %}
+    <div class="speaker-samples">
+      {% for speaker in ('A', 'B') %}
+      {% set sample = labeled|selectattr('speaker', 'equalto', speaker) %}
+      {% for segment in sample if segment.start < segment.end %}
+        {% if loop.first %}
+        <div>
+          <span class="hint" id="speaker-sample-{{ speaker }}">화자 {{ speaker }} 대표 발언</span>
+          <audio controls preload="none" aria-labelledby="speaker-sample-{{ speaker }}"
+                 src="{{ source }}/audio/{{ segment.segment_id }}"></audio>
+        </div>
         {% endif %}
-        <a class="button secondary" href="{{ source }}#segment-{{ segment.segment_id }}">근거 링크</a>
+      {% endfor %}
+      {% endfor %}
+    </div>
+    {% endif %}
+    <div class="call-links" role="group" aria-label="내 목소리 선택">
+      <button class="secondary" type="button" data-speaker-choice="A" aria-pressed="false">A가 나</button>
+      <button class="secondary" type="button" data-speaker-choice="B" aria-pressed="false">B가 나</button>
+      <button class="secondary" type="button" data-speaker-choice="" aria-pressed="true">나중에</button>
+    </div>
+  </div>
+  {% elif segments or result.schema_version == 1 %}
+  <p class="hint">이 통화에는 화자 정보가 없습니다.</p>
+  {% endif %}
+  {% if result.schema_version == 2 %}
+    {% for segment in segments %}
+    {% set speaker = segment.speaker|default(none) %}
+    <article class="call-segment{% if speaker %} speaker-{{ speaker|lower }}{% elif labeled %} speaker-unknown{% endif %}" id="segment-{{ segment.segment_id }}" tabindex="-1">
+      {% if labeled %}
+      <h3{% if speaker %} data-speaker-label="{{ speaker }}"{% endif %}>{{ '화자 ' ~ speaker if speaker else '화자 미확인' }}</h3>
+      {% endif %}
+      <p>{{ segment.text }}</p>
+      <div class="segment-meta">
+        <span>{{ timecode(segment.start) }}–{{ timecode(segment.end) }}</span>
+        {% if audio_available and segment.start < segment.end %}
+        <a href="{{ source }}/audio/{{ segment.segment_id }}">구간 원음 재생</a>
+        {% endif %}
+        <a href="{{ source }}#segment-{{ segment.segment_id }}">근거 링크</a>
       </div>
     </article>
     {% else %}{% if result.synthetic %}<p class="hint">전사 구간이 없는 합성 결과입니다.</p>{% endif %}{% endfor %}
   {% else %}
+  <p class="hint">이 통화에는 화자 정보가 없습니다</p>
   <p class="hint">시간 구간이 없는 합성 결과</p><p>{{ result.text }}</p>
   {% endif %}
+  </call-transcript>
 </section>
 {% endif %}
 
