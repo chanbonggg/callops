@@ -26,16 +26,61 @@ class RecordingMetadataTests(ProductCase):
         self.assertEqual(row['classification_status'], 'PENDING')
         self.assertEqual(self.jobs(recording), [])
         listing = self.http('GET', '/').text
-        self.assertIn(f'href="{detail_url}">분류하기', listing)
+        self.assertIn(f'href="{detail_url}" aria-label="가상 거래처 A 통화 상세"', listing)
+        self.assertIn(f'action="{detail_url}/classify"', listing)
+        self.assertIn('value="BUSINESS_APPROVED">분류', listing)
+        self.assertNotIn('>보류<', listing)
         self.assertNotIn(f'action="{detail_url}/metadata"', listing)
         detail = self.http('GET', detail_url).text
         self.assertIn('2029-12-31T23:30', detail)
         self.assertIn(f'action="{detail_url}/metadata"', detail)
         self.assertIn(f'src="{detail_url}/audio"', detail)
-        approved = self.http('POST', detail_url + '/classify',
-                             data={'csrf': csrf, 'decision': 'BUSINESS_APPROVED'})
-        self.assertEqual(approved.headers['location'], detail_url)
+        for _ in range(2):
+            approved = self.http('POST', detail_url + '/classify',
+                                 data={'csrf': csrf, 'decision': 'BUSINESS_APPROVED', 'from_list': '1'})
+            self.assertEqual((approved.status_code, approved.headers['location']), (303, '/'))
+        self.assertEqual(self.row(recording)['counterparty'], '가상 거래처 A')
+        self.assertEqual(self.row(recording)['call_started_at'], datetime(2029, 12, 31, 14, 30, tzinfo=timezone.utc))
+        self.assertEqual([job['stage'] for job in self.jobs(recording)], ['STT'])
         self.assertNotIn(f'action="{detail_url}/metadata"', self.http('GET', detail_url).text)
+
+    def test_legacy_deferred_card_can_cancel_with_confirmation(self):
+        recording = self.ingest()
+        path = f'/recordings/{recording}'
+        csrf = self.login()
+        rejected = self.http('POST', path + '/classify', data={'csrf': csrf, 'decision': 'DEFERRED'})
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(self.row(recording)['classification_status'], 'PENDING')
+        with self.service.transaction() as conn:
+            conn.execute("UPDATE callops.recordings SET classification_status='DEFERRED' WHERE id=%s", (recording,))
+        listing = self.http('GET', '/').text
+        self.assertIn('>미분류<', listing)
+        self.assertIn(f'type="button" popovertarget="exclude-{recording}">취소', listing)
+        self.assertIn('popovertargetaction="hide">닫기', listing)
+        self.assertIn('value="PRIVATE_EXCLUDED">삭제 확인', listing)
+        self.assertNotIn('>보류<', listing)
+        self.assertNotIn('>보류<', self.http('GET', path).text)
+        self.assertEqual(self.row(recording)['classification_status'], 'DEFERRED')
+        audio = self.service.audio_path(self.row(recording))
+        excluded = self.http('POST', path + '/classify', data={
+            'csrf': csrf, 'decision': 'PRIVATE_EXCLUDED', 'unclassified_only': '1', 'from_list': '1',
+        })
+        self.assertEqual((excluded.status_code, excluded.headers['location']), (303, '/'))
+        self.assertEqual(self.row(recording)['classification_status'], 'PRIVATE_EXCLUDED')
+        self.assertEqual(self.row(recording)['deletion_state'], 'COMPLETE')
+        self.assertFalse(audio.exists())
+        self.assertEqual(self.jobs(recording), [])
+
+    def test_stale_cancellation_cannot_delete_an_approved_call(self):
+        recording = self.ingest()
+        csrf = self.login()
+        self.service.classify(recording, 'BUSINESS_APPROVED')
+        result = self.http('POST', f'/recordings/{recording}/classify', data={
+            'csrf': csrf, 'decision': 'PRIVATE_EXCLUDED', 'unclassified_only': '1', 'from_list': '1',
+        })
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(self.row(recording)['classification_status'], 'BUSINESS_APPROVED')
+        self.assertEqual(self.row(recording)['deletion_state'], 'NONE')
 
     def test_work_approval_saves_call_time_from_the_same_form(self):
         recording = self.ingest()

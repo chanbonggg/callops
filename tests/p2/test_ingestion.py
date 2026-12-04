@@ -149,7 +149,8 @@ class IngestionTests(ProductCase):
     def test_deferred_expiry_does_not_extend_and_get_does_not_mutate(self):
         recording = self.ingest()
         expires = self.row(recording)['expires_at']
-        self.service.classify(recording, 'DEFERRED')
+        with self.service.transaction() as conn:
+            conn.execute("UPDATE callops.recordings SET classification_status='DEFERRED' WHERE id=%s", (recording,))
         self.assertEqual(self.row(recording)['expires_at'], expires)
         self.advance(hours=72)
         self.login()

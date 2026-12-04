@@ -1,5 +1,5 @@
 {% extends "layout.html" %}
-{% from "call_fields.html" import call_date, timecode %}
+{% from "call_fields.html" import call_date, timecode, cancel_classification %}
 {% set main_class = "callops-page call-detail" %}
 {% set recording_url = '/recordings/' ~ row.id %}
 {% set source = recording_url ~ '/transcripts/' ~ artifact.id if artifact else '' %}
@@ -102,15 +102,14 @@
 </form>
 <form class="card" method="post" action="{{ recording_url }}/classify">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <div class="call-heading"><h2>통화 분류</h2><span class="count schedule-pending">{{ '보류' if row.classification_status == 'DEFERRED' else '미분류' }}</span></div>
-  <p class="hint">업무로 지정하면 입력한 통화 정보를 저장하고 AI 처리를 시작합니다.</p>
-  <button class="primary" form="call-metadata" formaction="{{ recording_url }}/classify"
-          name="decision" value="BUSINESS_APPROVED">업무로 지정</button>
+  <input type="hidden" name="unclassified_only" value="1">
+  <div class="call-heading"><h2>통화 분류</h2><span class="count schedule-pending">미분류</span></div>
+  <p class="hint">분류하면 입력한 통화 정보를 저장하고 AI 처리를 시작합니다.</p>
   <div class="actions">
-    <button class="secondary" name="decision" value="DEFERRED">보류</button>
-    <button class="danger" name="decision" value="PRIVATE_EXCLUDED">사적 통화</button>
+    <button class="primary" form="call-metadata" formaction="{{ recording_url }}/classify"
+            name="decision" value="BUSINESS_APPROVED">분류</button>
+    {{ cancel_classification(row.id) }}
   </div>
-  <p class="hint">사적으로 지정하면 서버의 관리 사본을 삭제합니다.</p>
 </form>
 {% elif not pinned %}
   {% if row.summary %}

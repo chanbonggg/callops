@@ -309,8 +309,8 @@ class Service:
         self.maintain()
         return str(row['id'])
 
-    def classify(self, recording_id, decision, *, metadata=None):
-        if decision not in ('BUSINESS_APPROVED', 'PRIVATE_EXCLUDED', 'DEFERRED'):
+    def classify(self, recording_id, decision, *, metadata=None, unclassified_only=False):
+        if decision not in ('BUSINESS_APPROVED', 'PRIVATE_EXCLUDED'):
             raise Conflict('INVALID_DECISION')
         if metadata is not None and decision == 'BUSINESS_APPROVED':
             metadata = counterparty_name(metadata[0]), parse_call_time(metadata[1])
@@ -321,8 +321,9 @@ class Service:
             if (row['deletion_state'] != 'NONE' or row['classification_status'] in ('PRIVATE_EXCLUDED', 'EXPIRED')
                     or (row['classification_status'] in ('PENDING', 'DEFERRED') and row['expires_at'] <= now)):
                 raise Conflict('RECORDING_DELETED')
-            if row['classification_status'] == 'BUSINESS_APPROVED' and decision == 'DEFERRED':
-                raise Conflict('INVALID_DECISION')
+            if (unclassified_only and decision == 'PRIVATE_EXCLUDED'
+                    and row['classification_status'] == 'BUSINESS_APPROVED'):
+                raise Conflict('CLASSIFICATION_CHANGED')
             if decision == 'BUSINESS_APPROVED':
                 if audio_expired(row, now):
                     raise Conflict('INPUT_EXPIRED')

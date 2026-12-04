@@ -290,6 +290,13 @@ html { scroll-padding-bottom: 76px; }
 .call-heading { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
 .call-heading h2 { min-width: 0; }
 .call-heading .count { flex: none; margin: 0; }
+.classify-confirmation {
+  display: none;
+  width: min(360px, calc(100% - 32px));
+  color: var(--ink);
+  box-shadow: 0 8px 32px #192b2433;
+}
+.classify-confirmation:popover-open { display: grid; }
 .processing-stage { display: grid; gap: 6px; }
 .processing-stage + .processing-stage { border-top: 1px solid var(--line); padding-top: 8px; }
 .processing-stage h3 { margin: 0; font-size: 14px; }

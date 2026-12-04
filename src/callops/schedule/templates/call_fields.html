@@ -24,3 +24,17 @@
   <a class="button {{ 'quiet' if current == 'question' else 'secondary' }}" href="/questions"{% if current == 'question' %} aria-current="page"{% endif %}>통화에 질문</a>
 </nav>
 {% endmacro %}
+
+{% macro cancel_classification(recording_id) -%}
+{% set confirmation = 'exclude-' ~ recording_id %}
+<button class="danger" type="button" popovertarget="{{ confirmation }}">취소</button>
+<div class="card classify-confirmation" id="{{ confirmation }}" popover role="dialog"
+     aria-labelledby="{{ confirmation }}-title" aria-describedby="{{ confirmation }}-description">
+  <h2 id="{{ confirmation }}-title">이 통화를 사적으로 제외할까요?</h2>
+  <p class="hint" id="{{ confirmation }}-description">사적 통화로 제외하고 서버 관리 사본을 삭제합니다. 휴대전화 원본은 유지됩니다.</p>
+  <div class="actions">
+    <button class="secondary" type="button" autofocus popovertarget="{{ confirmation }}" popovertargetaction="hide">닫기</button>
+    <button class="danger" name="decision" value="PRIVATE_EXCLUDED">삭제 확인</button>
+  </div>
+</div>
+{%- endmacro %}

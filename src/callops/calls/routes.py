@@ -181,12 +181,15 @@ def routes(service, queue):
         if {'counterparty', 'call_started_at'} <= form.keys():
             metadata = form['counterparty'], form['call_started_at']
         try:
-            service.classify(recording_id, decision, metadata=metadata)
+            service.classify(recording_id, decision, metadata=metadata,
+                             unclassified_only=form.get('unclassified_only') == '1')
         except Conflict as exc:
             message = METADATA_ERRORS.get(str(exc))
             if message is None:
                 raise
             return detail(request, form=form, error=message)
+        if form.get('from_list') == '1':
+            return RedirectResponse('/', status_code=303)
         location = f'/recordings/{recording_id}' if decision == 'BUSINESS_APPROVED' else '/'
         return RedirectResponse(location, status_code=302)
 
