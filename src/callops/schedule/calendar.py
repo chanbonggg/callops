@@ -4,7 +4,7 @@ import json
 import re
 
 from ..common import Conflict, digest, identifier
-from .service import event_fields
+from .service import schedule_fields
 
 
 SENDABLE_APPROVALS = '''SELECT c.logical_item_id, c.revision, c.start_at, c.expires_at, s.revision AS schedule_revision,
@@ -31,7 +31,7 @@ def payload_checksum(row):
     snapshot = row['snapshot']
     if digest(json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode('utf-8')) != row['snapshot_sha256']:
         raise Conflict('CALENDAR_APPROVAL_CHANGED')
-    payload = {field: snapshot[field] for field in ('title', 'start_at', 'end_at')}
+    payload = {field: snapshot[field] for field in ('title', 'start_at', 'end_at') if field in snapshot}
     return digest(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8'))
 
 
@@ -62,7 +62,7 @@ def commit_mock_event(service, candidate_id, revision, event_id):
         conn.execute('''UPDATE callops.calendar_deliveries SET candidate_id=%s,revision=%s,payload_sha256=%s,
             synced_schedule_revision=%s WHERE logical_item_id=%s''',
                      (candidate_id, revision, checksum, row['schedule_revision'], event_id))
-        fields = tuple(row['snapshot'][field] for field in ('title', 'start_at', 'end_at'))
+        fields = tuple(row['snapshot'].get(field) for field in ('title', 'start_at', 'end_at'))
         conn.execute('''INSERT INTO callops.mock_calendar_events (event_id,payload_sha256,title,start_at,end_at)
             VALUES (%s,%s,%s,%s,%s)''', (event_id, checksum, *fields))
         return checksum
@@ -93,9 +93,9 @@ def send_schedule(service, candidate_id, revision):
             WHERE logical_item_id=%s AND payload_sha256=%s''', (event_id, checksum))
 
 
-LINKED_SCHEDULE = '''SELECT s.id,s.recording_id,s.title,s.start_at,s.end_at,s.revision,s.deleted_at,
+LINKED_SCHEDULE = '''SELECT s.id,s.recording_id,s.title,s.start_at,s.revision,s.deleted_at,
         d.synced_schedule_revision,d.synced_event_version,e.version AS remote_version,e.deleted AS remote_deleted,
-        e.title AS remote_title,e.start_at AS remote_start_at,e.end_at AS remote_end_at,
+        e.title AS remote_title,e.start_at AS remote_start_at,
         CASE WHEN f.id IS NOT NULL THEN a.snapshot END AS agreement
     FROM callops.schedules s
     JOIN callops.recordings r ON r.id=s.recording_id
@@ -133,17 +133,17 @@ def sync_status(row):
     return 'local_changed' if local_changed else 'synced'
 
 
-def event_payload(title, start, end):
-    return {'title': title, 'start_at': start.isoformat(), 'end_at': end.isoformat()} if title is not None else None
+def event_payload(title, start):
+    return {'title': title, 'start_at': start.isoformat()} if title is not None else None
 
 
 def linked_calendar_json(row):
     agreement = row['agreement']
     return {'id': str(row['id']), 'revision': row['revision'], 'remote_version': row['remote_version'],
             'status': sync_status(row), 'remote_deleted': row['remote_deleted'],
-            'current': event_payload(row['title'], row['start_at'], row['end_at']),
-            'remote': event_payload(row['remote_title'], row['remote_start_at'], row['remote_end_at']),
-            'agreement': agreement,
+            'current': event_payload(row['title'], row['start_at']),
+            'remote': event_payload(row['remote_title'], row['remote_start_at']),
+            'agreement': {key: value for key, value in agreement.items() if key != 'end_at'} if agreement else None,
             'evidence': [f"/recordings/{row['recording_id']}/transcripts/{agreement['transcript_id']}#segment-{segment}"
                          for segment in agreement['segment_ids']] if agreement else []}
 
@@ -155,21 +155,11 @@ def sync_version(form, name):
     return int(value)
 
 
-def sync_fields(form, *, local):
-    try:
-        fields = event_fields(form.get('title'), form.get('start') or None, form.get('end') or None, local=local)
-        if None in fields:
-            raise ValueError('Both times are required')
-    except (ValueError, OverflowError):
-        raise Conflict('INVALID_SCHEDULE_FIELDS') from None
-    return fields
-
-
 def write_mock_event(conn, schedule_id, fields):
-    values = fields or (None, None, None)
+    values = fields or (None, None)
     payload = event_payload(*values)
     checksum = digest(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8'))
-    return conn.execute('''UPDATE callops.mock_calendar_events SET title=%s,start_at=%s,end_at=%s,
+    return conn.execute('''UPDATE callops.mock_calendar_events SET title=%s,start_at=%s,end_at=NULL,
         deleted=%s,version=version+1,payload_sha256=%s WHERE event_id=%s RETURNING version''',
                         (*values, fields is None, checksum, schedule_id)).fetchone()['version']
 
@@ -180,7 +170,7 @@ def change_mock_event(service, schedule_id, form):
     if action not in ('edit', 'delete'):
         raise Conflict('INVALID_CALENDAR_SYNC')
     version = sync_version(form, 'remote_version')
-    fields = sync_fields(form, local=False) if action == 'edit' else None
+    fields = schedule_fields(form, local=False) if action == 'edit' else None
     with service.transaction() as conn:
         row = linked_schedule(conn, service, schedule_id)
         if row['remote_version'] != version:
@@ -189,7 +179,7 @@ def change_mock_event(service, schedule_id, form):
             if action == 'delete':
                 return version
             raise Conflict('CALENDAR_EVENT_DELETED')
-        if fields == (row['remote_title'], row['remote_start_at'], row['remote_end_at']):
+        if fields == (row['remote_title'], row['remote_start_at']):
             return version
         return write_mock_event(conn, schedule_id, fields)
 
@@ -200,7 +190,7 @@ def change_linked_calendar(service, schedule_id, form):
         raise Conflict('INVALID_CALENDAR_SYNC')
     revision = sync_version(form, 'revision')
     version = sync_version(form, 'remote_version')
-    fields = sync_fields(form, local=True) if action == 'edit' else None
+    fields = schedule_fields(form) if action == 'edit' else None
     with service.transaction() as conn:
         row = linked_schedule(conn, service, schedule_id)
         if (revision, version) != (row['revision'], row['remote_version']):
@@ -218,12 +208,12 @@ def change_linked_calendar(service, schedule_id, form):
             raise Conflict('CALENDAR_EVENT_DELETED')
         if remote_changed and (status == 'conflict' or action != 'pull') and form.get('resolve') != 'yes':
             raise Conflict('CALENDAR_SYNC_CONFLICT')
-        if status == 'synced' and fields == (row['title'], row['start_at'], row['end_at']):
+        if status == 'synced' and fields == (row['title'], row['start_at']):
             return row
 
         if action == 'pull':
             if not row['remote_deleted']:
-                fields = (row['remote_title'], row['remote_start_at'], row['remote_end_at'])
+                fields = (row['remote_title'], row['remote_start_at'])
         else:
             version = write_mock_event(conn, schedule_id, fields)
         if fields is None:
@@ -231,7 +221,7 @@ def change_linked_calendar(service, schedule_id, form):
                 approved_candidate_id=NULL,approved_revision=NULL,deleted_at=%s,revision=revision+1 WHERE id=%s''',
                          (service.clock(), schedule_id))
         else:
-            conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=%s,revision=revision+1
+            conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=NULL,revision=revision+1
                 WHERE id=%s''', (*fields, schedule_id))
         conn.execute('''UPDATE callops.calendar_deliveries SET synced_event_version=%s,synced_schedule_revision=%s
             WHERE logical_item_id=%s''', (version, revision + 1, schedule_id))

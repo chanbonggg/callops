@@ -7,6 +7,8 @@ from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
 
+from psycopg.types.json import Jsonb
+
 from callops.common import digest
 from callops.processing.fake_worker import FakeWorker
 from callops.schedule.service import store_candidates
@@ -60,6 +62,47 @@ class ScheduleCandidateTests(ProductCase):
         with self.service.transaction() as conn:
             conn.execute("DELETE FROM callops.schedules WHERE source='manual' AND request_id=%s", (request_id,))
 
+    def test_single_time_candidate_can_be_approved_and_sent(self):
+        confirmed = self.event(confirmed=True)
+        del confirmed['end']
+        recording, _, job, data, report = self.prepare_analysis([confirmed, confirmed | {'confirmed': False}])
+        self.assertEqual(self.upload(job, data, report).status_code, 200)
+        candidate, proposed = self.candidates(recording)
+        self.assertEqual(proposed['status'], 'NEEDS_CONFIRMATION')
+        csrf = self.login()
+        review = self.review(recording)
+        self.assertEqual(self.http('POST', f"{review}/{candidate['id']}",
+                                  data={'csrf': csrf, 'revision': 1, 'action': 'approve'}).status_code, 303)
+        self.assertEqual(self.http('POST', f"/schedules/{candidate['id']}/send",
+                                  data={'csrf': csrf, 'revision': 1}).status_code, 303)
+        schedule, = self.http('GET', '/api/schedules').json()['schedules']
+        self.assertEqual((schedule['start_at'], schedule['calendar_status']),
+                         ('2030-01-03T05:00:00+00:00', 'SUCCEEDED'))
+        self.assertNotIn('end_at', schedule)
+
+    def test_legacy_approval_keeps_its_calendar_checksum(self):
+        event = self.event(end='2030-01-03T15:00:00+09:00')
+        recording, _, job, data, report = self.prepare_analysis([event])
+        self.assertEqual(self.upload(job, data, report).status_code, 200)
+        candidate, = self.candidates(recording)
+        candidate_id = candidate['id']
+        csrf = self.login()
+        form = {'csrf': csrf, 'revision': 1}
+        self.assertEqual(self.http('POST', f'{self.review(recording)}/{candidate_id}',
+                                  data=form | {'action': 'approve'}).status_code, 303)
+        with self.service.transaction() as conn:
+            row = conn.execute('SELECT schedule_id,snapshot FROM callops.schedule_approvals WHERE candidate_id=%s',
+                               (candidate_id,)).fetchone()
+            snapshot = row['snapshot'] | {'end_at': '2030-01-03T06:00:00+00:00'}
+            snapshot_hash = digest(json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode('utf-8'))
+            conn.execute('UPDATE callops.schedule_approvals SET snapshot=%s,snapshot_sha256=%s WHERE candidate_id=%s',
+                         (Jsonb(snapshot), snapshot_hash, candidate_id))
+        self.assertEqual(self.http('POST', f'/schedules/{candidate_id}/send', data=form).status_code, 303)
+        payload = {key: snapshot[key] for key in ('title', 'start_at', 'end_at')}
+        expected = digest(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8'))
+        state = self.calendar_state(row['schedule_id'])
+        self.assertEqual((state['status'], state['event_sha256']), ('SUCCEEDED', expected))
+
     def test_manual_schedule_web_lifecycle_and_stale_edit(self):
         create = '/schedules/manual/new'
         self.assertEqual(self.http('GET', create).status_code, 401)
@@ -67,16 +110,16 @@ class ScheduleCandidateTests(ProductCase):
         self.assertIn(f'href="{create}"', self.http('GET', '/schedules').text)
         page = self.http('GET', create)
         self.assertEqual(page.status_code, 200)
+        self.assertNotIn('name="end"', page.text)
         request_id = re.search(r'name="request_id" value="([^"]+)"', page.text)[1]
         self.addCleanup(self.remove_manual_schedule, request_id)
-        form = {'request_id': request_id, 'title': '<가상 검토 일정>',
-                'start': '2030-01-02T23:55:15', 'end': '2030-01-03T00:15'}
+        form = {'request_id': request_id, 'title': '<가상 검토 일정>', 'start': '2030-01-02T23:55:15'}
         self.assertEqual(self.http('POST', create, data=form).status_code, 403)
         form['csrf'] = csrf
-        bad_end = '2030-01-02T23:40'
-        invalid = self.http('POST', create, data=form | {'end': bad_end})
+        bad_start = '2030-02-30T23:40'
+        invalid = self.http('POST', create, data=form | {'start': bad_start})
         self.assertEqual(invalid.status_code, 409)
-        for value in (request_id, '&lt;가상 검토 일정&gt;', form['start'], bad_end):
+        for value in (request_id, '&lt;가상 검토 일정&gt;', bad_start):
             self.assertIn(f'value="{value}"', invalid.text)
 
         for _ in range(2):
@@ -91,8 +134,7 @@ class ScheduleCandidateTests(ProductCase):
         self.assertIn(f'value="{form["start"]}"', edit_page.text)
         self.assertIn(f'href="{path}/delete"', edit_page.text)
         revision = re.search(r'name="revision" value="([^"]+)"', edit_page.text)[1]
-        edit = form | {'revision': revision, 'title': '수정한 검토 일정',
-                       'start': '2030-02-01T00:05', 'end': '2030-02-02T00:00'}
+        edit = form | {'revision': revision, 'title': '수정한 검토 일정', 'start': '2030-02-01T00:05'}
         response = self.http('POST', path, data=edit)
         self.assertEqual((response.status_code, response.headers['location']), (303, '/schedules?date=2030-02-01'))
         february = self.http('GET', response.headers['location']).text
@@ -134,6 +176,8 @@ class ScheduleCandidateTests(ProductCase):
         response = self.http('POST', '/api/schedules/manual', data=form)
         self.assertEqual(response.status_code, 201)
         manual_id = response.json()['id']
+        with self.service.transaction() as conn:
+            conn.execute("UPDATE callops.schedules SET end_at='2030-01-03T00:15+09:00' WHERE id=%s", (manual_id,))
         self.assertNotEqual(manual_id, form['request_id'])
         self.assertEqual(response.json()['start_at'], '2030-01-02T14:55:00+00:00')
         replay = self.http('POST', '/api/schedules/manual', data=form)
@@ -150,9 +194,9 @@ class ScheduleCandidateTests(ProductCase):
         self.assertIn('href="/schedules?date=2030-02-01" aria-label="다음 달"', today)
         selected = self.http('GET', '/schedules?date=2030-01-03').text
         self.assertIn('<h2 id="agenda-date">1월 3일 목요일</h2>', selected)
-        self.assertIn('2030년 1월 3일 목요일, 일정 2개', selected)
-        self.assertLess(selected.index('가상 일정 &lt;직접&gt;'), selected.index('가상 거래처 방문 &lt;검토&gt;'))
-        self.assertIn('직접 입력</span>', selected)
+        self.assertIn('2030년 1월 3일 목요일, 일정 1개', selected)
+        self.assertNotIn('가상 일정 &lt;직접&gt;', selected)
+        self.assertIn('직접 입력</span>', self.http('GET', '/schedules?date=2030-01-02').text)
         self.assertIn('통화에서 승인</span>', selected)
         self.assertIn(f'href="{call["evidence"][0]}"', selected)
         self.assertEqual(self.http('POST', f'/schedules/{manual_id}/send', data={'csrf': csrf, 'revision': 1}).status_code, 409)
@@ -233,7 +277,7 @@ class ScheduleCandidateTests(ProductCase):
         }).status_code, 401)
         csrf = self.login()
         self.assertEqual(self.http('POST', path, data=form).status_code, 403)
-        for changes in ({'title': '  '}, {'start': '2030-02-29T23:59'}, {'end': ''},
+        for changes in ({'title': '  '}, {'start': '2030-02-29T23:59'}, {'start': ''},
                         {'end': form['start']}, {'start': '2030-02-28T23:59:59+09:00'}):
             with self.subTest(changes=changes):
                 self.assertEqual(self.http('POST', path, data=form | changes | {'csrf': csrf}).status_code, 409)
@@ -277,7 +321,7 @@ class ScheduleCandidateTests(ProductCase):
         self.assertIn('name="action" value="edit"', invalid.text)
         self.assertEqual(self.http('POST', action, data=base | edit).status_code, 303)
         saved = self.http('GET', path).text
-        self.assertIn('value="2030-01-03 15:00"', saved)
+        self.assertIn('value="2030-01-03 14:00"', saved)
         self.assertIn('name="action" value="approve"', saved)
         self.assertEqual(self.http('POST', action, data=base | {'action': 'approve'}).status_code, 409)
         base |= {'revision': 2, 'status': 'AWAITING_APPROVAL'}
@@ -410,8 +454,7 @@ class ScheduleCandidateTests(ProductCase):
                     self.assertIn('등록 이후 승인 내용이 변경됐습니다.',
                                   self.http('GET', '/schedules?date=2030-01-03').text)
                 else:
-                    payload = {'title': '보정한 가상 방문', 'start_at': '2030-01-03T05:00:00+00:00',
-                               'end_at': '2030-01-03T07:00:00+00:00'}
+                    payload = {'title': '보정한 가상 방문', 'start_at': '2030-01-03T05:00:00+00:00'}
                     self.assertEqual(after['event_sha256'], digest(json.dumps(payload, ensure_ascii=False,
                                                                              sort_keys=True).encode('utf-8')))
 

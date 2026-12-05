@@ -83,7 +83,8 @@ def score(case, result, *, long=False):
         if f"{day.day}일" not in result.summary.text and day.isoformat() not in result.summary.text:
             issues.append("SUMMARY_MISSING_CHANGED_DATE")
     if case_id == "T10":
-        if sorted(time_pair(event) for event in result.events if event.start_at and event.end_at) != expected["time_pairs"]:
+        starts = sorted(event.start_at.isoformat() for event in result.events if event.start_at)
+        if starts != sorted(start for start, _ in expected["time_pairs"]):
             issues.append("WRONG_EVENT_TIME")
     elif case_id == "T09" and any(event.status != "cancelled" for event in result.events):
         issues.append("ACTIVE_EVENT_AFTER_CANCELLATION")
@@ -108,10 +109,10 @@ def score(case, result, *, long=False):
                 issues.append("WRONG_EVENT_SUBJECT_OR_STATUS")
             if 2 not in event.segment_ids:
                 issues.append("MISSING_EVENT_EVIDENCE")
-            if time_pair(event) == expected["time_pairs"][0] and 3 in event.segment_ids:
+            if event.start_at and event.start_at.isoformat() == expected["time_pairs"][0][0] and 3 in event.segment_ids:
                 issues.append("UNRELATED_EVENT_EVIDENCE")
         if case_id not in {"T10", "T09"} and "start_at" in expected:
-            if time_pair(event) != [expected["start_at"], expected["end_at"]]:
+            if not event.start_at or event.start_at.isoformat() != expected["start_at"]:
                 issues.append("WRONG_EVENT_TIME")
         if case_id == "T09" and time_pair(event) != expected["cancelled_time_pair"]:
             issues.append("WRONG_CANCELLED_EVENT_TIME")

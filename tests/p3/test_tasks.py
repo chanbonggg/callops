@@ -1,5 +1,6 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier
 from uuid import uuid4
 
@@ -16,6 +17,22 @@ class TaskTests(ProductCase):
         with self.service.transaction() as conn:
             conn.execute('DELETE FROM callops.tasks WHERE request_id=%s', (request_id,))
 
+    def test_date_only_deadline_overdue_at_korean_midnight(self):
+        self.now = datetime.fromisoformat('2030-01-04T14:59:59+00:00')
+        csrf = self.login()
+        response = self.http('POST', '/api/tasks', data=self.form() | {'csrf': csrf, 'due': '2030-01-04'})
+        self.assertEqual(response.status_code, 201)
+        task = response.json()
+        self.assertEqual((task['due_date'], task['due_at']), ('2030-01-04', None))
+        before = self.http('GET', '/tasks?overdue=1')
+        self.assertEqual(before.status_code, 200)
+        self.assertNotIn(task['title'], before.text)
+        self.now = datetime.fromisoformat('2030-01-04T15:00:00+00:00')
+        after = self.http('GET', '/tasks?overdue=1')
+        self.assertEqual(after.status_code, 200)
+        self.assertIn(task['title'], after.text)
+        self.assertIn('value="2030-01-04"', self.http('GET', f"/tasks/{task['id']}").text)
+
     def test_web_task_lifecycle_and_stale_edit(self):
         self.assertEqual(self.http('GET', '/tasks').status_code, 401)
         csrf = self.login()
@@ -23,12 +40,13 @@ class TaskTests(ProductCase):
         page = self.http('GET', '/tasks')
         request_id = re.search(r'name="request_id" value="([^"]+)"', page.text)[1]
         self.addCleanup(self.remove_task, request_id)
-        form = {'request_id': request_id, 'title': '<가상 견적서>', 'due': ''}
+        form = {'request_id': request_id, 'title': '<가상 견적서>', 'due_date': '', 'due_time': ''}
         self.assertEqual(self.http('POST', '/tasks', data=form).status_code, 403)
         form['csrf'] = csrf
-        invalid = self.http('POST', '/tasks', data=form | {'due': '2030-02-29T12:00'})
+        invalid = self.http('POST', '/tasks', data=form | {'due_date': '2030-02-29', 'due_time': '12:00'})
         self.assertEqual(invalid.status_code, 422)
-        self.assertIn('value="2030-02-29T12:00"', invalid.text)
+        self.assertIn('value="2030-02-29"', invalid.text)
+        self.assertIn('value="12:00"', invalid.text)
         self.assertIn('value="&lt;가상 견적서&gt;"', invalid.text)
         self.assertIn(f'value="{request_id}"', invalid.text)
         for _ in range(2):

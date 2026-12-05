@@ -30,11 +30,9 @@
       <div class="card linked-fields">
         <label for="linked-title">제목</label>
         <input id="linked-title" name="title" value="{{ fields.get('title', '') }}" maxlength="160" required{% if invalid_fields %} aria-describedby="linked-error"{% endif %}>
-        {% for name, label in [('start', '시작'), ('end', '종료')] %}
-          <label for="linked-{{ name }}">{{ label }} · 한국 시간</label>
-          <input id="linked-{{ name }}" name="{{ name }}" value="{{ fields.get(name, '') }}" required
-                 {% if invalid_fields %}aria-describedby="linked-error" placeholder="예: 2026-11-19T15:00"{% else %}type="datetime-local" step="1"{% endif %}>
-        {% endfor %}
+        <label for="linked-start">약속 날짜·시각 · 한국 시간</label>
+        <input id="linked-start" name="start" value="{{ fields.get('start', '') }}" required
+               {% if invalid_fields %}aria-describedby="linked-error" placeholder="예: 2026-11-19T15:00"{% else %}type="datetime-local" step="1"{% endif %}>
       </div>
       <p class="hint">저장하면 변경한 내용이 모의 Calendar에도 반영돼요.</p>
       <div class="actions"><a class="button secondary" href="{{ detail_url }}">취소</a><button class="primary">변경 저장</button></div>
@@ -49,7 +47,7 @@
       <input type="hidden" name="action" value="resolve">
       {% if draft %}
         <input type="hidden" name="draft" value="yes">
-        {% for name in ('title', 'start', 'end') %}<input type="hidden" name="{{ name }}" value="{{ draft[name] }}">{% endfor %}
+        {% for name in ('title', 'start') %}<input type="hidden" name="{{ name }}" value="{{ draft[name] }}">{% endfor %}
       {% endif %}
       {% set same_day = remote and local_option.day == remote.day %}
       {% if same_day %}<p class="hint">{{ local_option.date_label }} · 한국 시간</p>{% endif %}

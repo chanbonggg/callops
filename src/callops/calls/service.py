@@ -349,7 +349,7 @@ class Service:
             WHERE id=%s''', (recording_id,))
         conn.execute('DELETE FROM callops.schedule_candidates WHERE recording_id=%s', (recording_id,))
         conn.execute('DELETE FROM callops.task_candidates WHERE recording_id=%s', (recording_id,))
-        conn.execute('''UPDATE callops.tasks SET recording_id=NULL,title=NULL,due_at=NULL,status=NULL,
+        conn.execute('''UPDATE callops.tasks SET recording_id=NULL,title=NULL,due_at=NULL,due_date=NULL,status=NULL,
             completed_at=NULL,deleted_at=COALESCE(deleted_at,%s),revision=revision+1
             WHERE recording_id=%s''', (self.clock(), recording_id))
         conn.execute('''WITH removed_schedules AS (

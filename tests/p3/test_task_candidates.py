@@ -34,6 +34,19 @@ class TaskCandidateTests(ProductCase):
     def tasks(self):
         return self.http('GET', '/api/tasks').json()['tasks']
 
+    def test_date_only_deadline_reaches_the_task_list(self):
+        recording, _, worker = self.start_analysis()
+        self.assertTrue(worker.once(tasks=[self.candidate(due_at='2030-01-04')])['accepted'])
+        candidate, = self.rows(recording)
+        path = self.review(recording)
+        csrf = self.login()
+        self.assertIn('name="due_date" value="2030-01-04"', self.http('GET', path).text)
+        approval = self.approval(csrf, candidate, due_date='2030-01-04', due_time='')
+        self.assertEqual(self.http('POST', path, data=approval).status_code, 303)
+        task, = self.tasks()
+        self.assertEqual((task['due_date'], task['due_at'], task['status']), ('2030-01-04', None, 'OPEN'))
+        self.assertIn('1월 4일 금요일까지', self.http('GET', '/tasks').text)
+
     def test_review_concurrent_approval_reject_and_task_lifecycle(self):
         recording, transcript, worker = self.start_analysis()
         proposal = self.candidate(due_at='2030-01-03T19:00:00+09:00')

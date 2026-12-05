@@ -42,13 +42,12 @@
     </div>
   {% for row in events %}
     {% set start = row.start %}
-    {% set end = row.end %}
     <details class="card calendar-event">
       <summary>
         <span class="calendar-event-info">
           <strong>{{ row.title }}</strong>
           <span class="hint">
-            <time datetime="{{ start.isoformat() }}">{% if start.date() != selected %}{{ start.month }}월 {{ start.day }}일 {% endif %}{{ start.strftime('%H:%M:%S' if start.second else '%H:%M') }}</time>–<time datetime="{{ end.isoformat() }}">{% if end.date() != selected %}{{ end.month }}월 {{ end.day }}일 {% endif %}{{ end.strftime('%H:%M:%S' if end.second else '%H:%M') }}</time>{% if row.counterparty %} · {{ row.counterparty }}{% endif %}
+            <time datetime="{{ start.isoformat() }}">{{ start.strftime('%H:%M:%S' if start.second else '%H:%M') }}</time>{% if row.counterparty %} · {{ row.counterparty }}{% endif %}
           </span>
         </span>
         <span class="count">{{ '직접 입력' if row.source == 'manual' else '통화에서 승인' }}</span>

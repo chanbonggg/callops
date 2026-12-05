@@ -1,4 +1,5 @@
 {% extends "layout.html" %}
+{% from "deadline.html" import deadline_inputs %}
 {% set recording_url = '/recordings/' ~ recording_id %}
 {% set labels = {'OPEN': '미완료', 'DONE': '완료', 'CANCELLED': '취소'} %}
 {% block title %}할 일 후보 검토{% endblock %}
@@ -37,9 +38,7 @@
     <input type="hidden" name="revision" value="{{ candidate.revision }}">
     <input type="hidden" name="output_version" value="{{ recording.output_decision_version }}">
     <label>제목 <input name="title" value="{{ candidate.title }}" required maxlength="160"></label>
-    <label>기한 <small>선택 · 한국 시간</small>
-      <input name="due" type="datetime-local" step="1" value="{{ candidate.due_at.astimezone(call_timezone).strftime('%Y-%m-%dT%H:%M:%S') if candidate.due_at else '' }}">
-    </label>
+    {{ deadline_inputs('candidate-' ~ candidate.id ~ '-due', due_input(candidate)) }}
     {% if compare %}
     <label>기존 할 일
       <select name="task_id">

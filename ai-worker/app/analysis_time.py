@@ -175,7 +175,8 @@ def revised_event(event, local_date, evidence):
     change, new = changes[0]
     if selected == new:
         return event, True
-    clock = CLOCK_RANGE.fullmatch(change[3].strip())
+    phrase = change[3].strip()
+    clock = CLOCK_RANGE.fullmatch(phrase) or re.fullmatch(CLOCK, phrase.removesuffix("로").rstrip())
     return event.model_copy(update={"date_text": change[2], "time_text": clock[0] if clock else None}), True
 
 
@@ -216,7 +217,8 @@ def task_deadline(raw, zone, local_date, evidence):
         return None
     match = re.fullmatch(rf"(.+?)\s+({CLOCK})\s*(?:까지)?", raw)
     if match is None:
-        return None
+        day = raw.removesuffix("까지").rstrip()
+        return resolve_date(day, local_date, evidence) if zone else None
     clock, _ = resolve_time(match[2])
     return local_datetime(resolve_date(match[1], local_date, evidence), clock, zone)
 

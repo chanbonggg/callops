@@ -1,0 +1,9 @@
+{% macro deadline_inputs(prefix, value, error_id=none) %}
+  {% set parts = value.split('T', 1) %}
+  <label for="{{ prefix }}-date">마감 날짜 <small>선택 · 한국 시간</small></label>
+  <input id="{{ prefix }}-date" name="due_date" value="{{ parts[0] }}"
+         {% if error_id %}placeholder="YYYY-MM-DD" aria-describedby="{{ error_id }}"{% else %}type="date"{% endif %}>
+  <label for="{{ prefix }}-time">마감 시각 <small>선택</small></label>
+  <input id="{{ prefix }}-time" name="due_time" value="{{ parts[1] if parts|length == 2 else '' }}"
+         {% if error_id %}placeholder="HH:MM" aria-describedby="{{ error_id }}"{% else %}type="time" step="1"{% endif %}>
+{% endmacro %}

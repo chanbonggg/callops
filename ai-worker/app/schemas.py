@@ -1,6 +1,6 @@
 """Input and output contracts for the standalone transcript analyzer."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -97,7 +97,7 @@ class Event(ExtractedEvent):
 
 class Task(ExtractedTask):
     assignee: Speaker | None
-    due_at: datetime | None
+    due_at: datetime | date | None
 
 
 class CallAnalysis(Extraction):

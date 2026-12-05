@@ -1,3 +1,4 @@
+{% from 'deadline.html' import deadline_inputs %}
 <!doctype html>
 <html lang="ko">
 <head>
@@ -27,10 +28,8 @@
       <input id="new-title" name="title" placeholder="할 일 제목" required maxlength="160"
              value="{{ form.get('title', '') }}" {% if error %}aria-describedby="form-error"{% endif %}>
       {% if error %}<p class="error" id="form-error" role="alert">{{ error }}</p>{% endif %}
-      <div class="fields" id="new-due-fields" {% if not form.get('due') and not error %}data-collapsible{% endif %}>
-        <label for="new-due">기한 <small>선택 · 한국 시간</small></label>
-        <input id="new-due" name="due" value="{{ form.get('due', '') }}"
-               {% if error %}placeholder="예: 2026-11-16T14:00" aria-describedby="form-error"{% else %}type="datetime-local" step="1"{% endif %}>
+      <div class="fields" id="new-due-fields" {% if not form_deadline(form) and not error %}data-collapsible{% endif %}>
+        {{ deadline_inputs('new-due', form_deadline(form), 'form-error' if error else none) }}
       </div>
       <div class="actions">
         <button type="button" class="secondary" id="toggle-due" aria-controls="new-due-fields" hidden>기한 설정</button>
@@ -52,7 +51,7 @@
             </span>
             <div>
               <strong>{{ task.title }}</strong>
-              <p class="hint">{% if task.overdue %}<span class="error">기한 초과</span> · {% endif %}{{ due_label(task.due_at) }}</p>
+              <p class="hint">{% if task.overdue %}<span class="error">기한 초과</span> · {% endif %}{{ due_label(task.due_at, task.due_date) }}</p>
               {% if task.transcript_id %}
                 {% for segment in task.segment_ids %}
                 <a href="/recordings/{{ task.recording_id }}/transcripts/{{ task.transcript_id }}#segment-{{ segment }}">전사 근거 {{ segment }}</a>
@@ -88,10 +87,10 @@
       <input id="edit-title" name="title" value="{{ form.get('title', '') }}" required maxlength="160"
              {% if error %}aria-describedby="form-error"{% endif %}>
       {% if error %}<p class="error" id="form-error" role="alert">{{ error }}</p>{% endif %}
-      <label for="edit-due">기한 <small>선택 · 한국 시간</small></label>
-      <input id="edit-due" name="due" value="{{ form.get('due', '') }}"
-             {% if error %}placeholder="예: 2026-11-16T14:00" aria-describedby="form-error"{% else %}type="datetime-local" step="1"{% endif %}>
-      <button type="button" class="secondary clear-due" data-clear-due="edit-due" hidden>기한 지우기</button>
+      <div class="fields" id="edit-due-fields">
+        {{ deadline_inputs('edit-due', form_deadline(form), 'form-error' if error else none) }}
+      </div>
+      <button type="button" class="secondary clear-due" data-clear-due="edit-due-fields" hidden>기한 지우기</button>
       <div class="actions">
         <a class="button secondary" href="/tasks">취소</a>
         <button class="primary" name="action" value="edit">저장</button>
@@ -129,7 +128,7 @@
       <label for="saved-title">제목</label>
       <input id="saved-title" value="{{ form.get('title', '') }}" readonly>
       <label for="saved-due">기한 <small>선택 · 한국 시간</small></label>
-      <input id="saved-due" value="{{ form.get('due', '') }}" readonly>
+      <input id="saved-due" value="{{ form_deadline(form) }}" readonly>
     </div>
     {% endif %}
   {% endif %}

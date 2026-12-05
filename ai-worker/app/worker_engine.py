@@ -136,7 +136,7 @@ def analysis_payload(result, *, model, prompt, elapsed):
             continue
         times = ' '.join(value for value in (event.date_text, event.time_text) if value)
         events.append({'title': event.title, 'start': event.start_at.isoformat() if event.start_at else None,
-                       'end': event.end_at.isoformat() if event.end_at and event.status == 'confirmed' else None,
+                       'confirmed': event.status == 'confirmed',
                        'time_hint': times[:240], 'segment_ids': event.segment_ids})
     for task in result.tasks:
         if task.status == 'cancelled':

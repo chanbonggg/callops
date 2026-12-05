@@ -50,8 +50,19 @@ def event_fields(title, start, end, *, local=False):
     return title, start, end
 
 
-def review_status(start, end):
-    return 'AWAITING_APPROVAL' if start is not None and end is not None else 'NEEDS_CONFIRMATION'
+def schedule_fields(form, *, local=True, required=True):
+    try:
+        title, start, _ = event_fields(form.get('title'), form.get('start') or None,
+                                       form.get('end') or None, local=local)
+        if required and start is None:
+            raise ValueError('Missing schedule time')
+    except (ValueError, OverflowError):
+        raise Conflict('INVALID_SCHEDULE_FIELDS') from None
+    return title, start
+
+
+def review_status(start, confirmed):
+    return 'AWAITING_APPROVAL' if start is not None and confirmed else 'NEEDS_CONFIRMATION'
 
 
 def validated_events(events, transcript):
@@ -60,20 +71,25 @@ def validated_events(events, transcript):
     candidates = []
     seen = set()
     for event in events:
-        if not isinstance(event, dict) or set(event) != {'title', 'start', 'end', 'time_hint', 'segment_ids'}:
+        if not isinstance(event, dict):
+            raise ValueError('Invalid schedule candidate')
+        fields = {'title', 'start', 'time_hint', 'segment_ids'}
+        legacy = set(event) == fields | {'end'}
+        if not legacy and (set(event) != fields | {'confirmed'} or type(event['confirmed']) is not bool):
             raise ValueError('Invalid schedule candidate')
         ids = event['segment_ids']
         if (not isinstance(ids, list) or not 1 <= len(ids) <= 10
                 or any(type(value) is not int or not 1 <= value <= len(transcript['segments']) for value in ids)
                 or len(set(ids)) != len(ids)):
             raise ValueError('Invalid evidence IDs')
-        title, start, end = event_fields(event['title'], event['start'], event['end'])
+        title, start, end = event_fields(event['title'], event['start'], event.get('end'))
+        status = review_status(start, end is not None if legacy else event['confirmed'])
         hint = checked_text(event['time_hint'], 240)
-        key = (title, start, end, hint, tuple(sorted(ids)))
+        key = (title, start, status, hint, tuple(sorted(ids)))
         if key in seen:
             continue
         seen.add(key)
-        candidates.append((title, start, end, hint, ids, review_status(start, end)))
+        candidates.append((title, start, end, hint, ids, status))
     return candidates
 
 
@@ -114,7 +130,7 @@ def review_candidates(service, recording_id):
 def list_schedules(service):
     with service.transaction() as conn:
         now = service.clock()
-        return conn.execute('''SELECT s.id,s.source,s.title,s.start_at,s.end_at,s.revision,s.recording_id,r.counterparty,
+        return conn.execute('''SELECT s.id,s.source,s.title,s.start_at,s.revision,s.recording_id,r.counterparty,
                 s.approved_revision,d.status AS delivery_status,d.revision AS delivery_revision,
                 d.candidate_id AS delivery_candidate_id,f.id AS transcript_id,
                 CASE WHEN f.id IS NOT NULL THEN a.candidate_id END AS candidate_id,
@@ -137,16 +153,16 @@ def list_schedules(service):
 def store_approval(conn, candidate, actor, now):
     logical_id = candidate['logical_item_id']
     candidate_id, revision = candidate['id'], candidate['revision']
-    fields = (candidate['title'], candidate['start_at'], candidate['end_at'])
+    title, start = candidate['title'], candidate['start_at']
     new_schedule = logical_id is None
     if new_schedule:
         logical_id = uuid4()
-        conn.execute('''INSERT INTO callops.schedules (id,source,recording_id,title,start_at,end_at)
-            VALUES (%s,'call',%s,%s,%s,%s)''', (logical_id, candidate['recording_id'], *fields))
+        conn.execute('''INSERT INTO callops.schedules (id,source,recording_id,title,start_at)
+            VALUES (%s,'call',%s,%s,%s)''', (logical_id, candidate['recording_id'], title, start))
         conn.execute('UPDATE callops.schedule_candidates SET logical_item_id=%s WHERE id=%s', (logical_id, candidate_id))
         conn.execute('UPDATE callops.recordings SET output_decision_version=output_decision_version+1 WHERE id=%s',
                      (candidate['recording_id'],))
-    snapshot = {'title': fields[0], 'start_at': fields[1].isoformat(), 'end_at': fields[2].isoformat(),
+    snapshot = {'title': title, 'start_at': start.isoformat(),
                 'transcript_id': str(candidate['transcript_id']), 'segment_ids': candidate['segment_ids']}
     checksum = digest(json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode('utf-8'))
     conn.execute('''INSERT INTO callops.schedule_approvals
@@ -157,9 +173,9 @@ def store_approval(conn, candidate, actor, now):
                      (candidate_id, revision, logical_id))
     else:
         # A later analysis may link to this schedule without adopting its proposal.
-        conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=%s,
+        conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=NULL,
             approved_revision=%s,revision=revision+1 WHERE id=%s AND approved_candidate_id=%s AND deleted_at IS NULL''',
-                     (*fields, revision, logical_id, candidate_id))
+                     (title, start, revision, logical_id, candidate_id))
     return logical_id
 
 
@@ -169,11 +185,7 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
     if action not in ('edit', 'approve', 'reject') or not re.fullmatch(r'[1-9][0-9]{0,9}', revision):
         raise Conflict('INVALID_SCHEDULE_ACTION')
     if action == 'edit':
-        try:
-            title, start, end = event_fields(form.get('title'), form.get('start') or None,
-                                             form.get('end') or None, local=True)
-        except (ValueError, OverflowError):
-            raise Conflict('INVALID_SCHEDULE_FIELDS') from None
+        title, start = schedule_fields(form, required=False)
     with service.transaction() as conn:
         recording = service.recording(conn, recording_id)
         require_reviewable(recording)
@@ -188,10 +200,11 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
         if action == 'edit':
             if status != form.get('status'):
                 raise Conflict('STALE_SCHEDULE_CANDIDATE')
-            if (title, start, end) != (candidate['title'], candidate['start_at'], candidate['end_at']):
-                conn.execute('''UPDATE callops.schedule_candidates SET title=%s,start_at=%s,end_at=%s,status=%s,
+            if ((title, start) != (candidate['title'], candidate['start_at'])
+                    or (status == 'NEEDS_CONFIRMATION' and start is not None)):
+                conn.execute('''UPDATE callops.schedule_candidates SET title=%s,start_at=%s,end_at=NULL,status=%s,
                     revision=revision+1,decided_at=NULL,decided_by=NULL WHERE id=%s''',
-                    (title, start, end, review_status(start, end), candidate_id))
+                    (title, start, review_status(start, True), candidate_id))
             return
 
         target = 'APPROVED' if action == 'approve' else 'REJECTED'

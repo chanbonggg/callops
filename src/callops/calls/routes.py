@@ -12,6 +12,7 @@ from ..common import Conflict, digest
 from ..schedule.service import review_candidates
 from ..processing.transcript import TRANSCRIPT_WARNINGS
 from ..task_candidates import decide_task_candidate, review_task_candidates
+from ..tasks import due_input
 from .audio import PCM_PREVIEW_TYPES, media_type, pcm_clip, pcm_preview
 from .service import CALL_TIMEZONE, audio_expired
 
@@ -20,6 +21,7 @@ TEMPLATES = Jinja2Templates(directory=Path(__file__).with_name('templates'))
 TEMPLATES.env.loader = ChoiceLoader([
     TEMPLATES.env.loader,
     FileSystemLoader(Path(__file__).parents[1] / 'schedule' / 'templates'),
+    FileSystemLoader(Path(__file__).parents[1] / 'task_templates'),
 ])
 METADATA_ERRORS = {
     'INVALID_COUNTERPARTY': '통화 상대는 줄바꿈 없이 100자 이내로 입력하세요.',
@@ -211,7 +213,7 @@ def routes(service, queue):
             error = error or str(exc)
         return TEMPLATES.TemplateResponse(request, 'task_candidates.html', {
             'recording': recording, 'recording_id': recording_id, 'candidates': candidates,
-            'tasks': tasks, 'csrf': request.state.login['csrf'], 'call_timezone': CALL_TIMEZONE,
+            'tasks': tasks, 'csrf': request.state.login['csrf'], 'due_input': due_input,
             'error': error, 'active_nav': 'calls',
         }, status_code=409 if error else 200)
 

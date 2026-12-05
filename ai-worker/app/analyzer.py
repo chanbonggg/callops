@@ -22,7 +22,7 @@ from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Ta
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v10"
+PROMPT_VERSION = "analysis-v11"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 ANALYSIS_TIMEOUT = 30 * 60
@@ -638,12 +638,12 @@ def normalize(extraction, transcript):
                 if len(ids) <= 10 and len(text) <= 4000:
                     summary = Summary(text=text, segment_ids=ids)
         start_at, end_at = event_times(event, zone, local_date, evidence)
-        if event.status != "cancelled" and (event.status != "confirmed" or end_at is None):
-            reviews.append(ReviewItem(reason="일정의 합의 여부 또는 시작·종료 시각 확인", segment_ids=event.segment_ids))
+        if event.status != "cancelled" and (event.status != "confirmed" or start_at is None):
+            reviews.append(ReviewItem(reason="일정의 합의 여부 또는 약속 시각 확인", segment_ids=event.segment_ids))
         events.append(Event(**event.model_dump(), start_at=start_at, end_at=end_at))
     for task in reconcile_task_handoffs(extraction.tasks, segments):
         if any(
-            event.status == "confirmed" and event.end_at is not None and event.time_text
+            event.status == "confirmed" and event.start_at is not None and event.time_text
             and task.deadline_text and task.deadline_text.endswith(event.time_text)
             and set(task.segment_ids).issubset(event.segment_ids)
             and any(

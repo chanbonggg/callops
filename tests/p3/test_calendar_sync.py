@@ -13,8 +13,8 @@ from callops.processing.fake_worker import FakeWorker
 from tests.support import ProductCase
 
 
-LOCAL_EDIT = {'title': '웹에서 바꾼 가상 방문', 'start': '2030-01-04T23:59:59', 'end': '2030-01-05T00:30'}
-REMOTE_EDIT = {'title': '모의 원격 <변경>', 'start': '2030-01-04T06:30:00-08:00', 'end': '2030-01-04T07:30:00-08:00'}
+LOCAL_EDIT = {'title': '웹에서 바꾼 가상 방문', 'start': '2030-01-04T23:59:59'}
+REMOTE_EDIT = {'title': '모의 원격 <변경>', 'start': '2030-01-04T06:30:00-08:00'}
 
 
 class CalendarSyncTests(ProductCase):
@@ -98,7 +98,7 @@ class CalendarSyncTests(ProductCase):
         pending = self.calendar(schedule_id)
         page = self.http('GET', path)
         self.assertIn('Google 변경 가져오기', page.text)
-        self.assertIn('오후 3:00–4:00', page.text)
+        self.assertIn('오후 3:00', page.text)
         self.assertEqual(self.calendar(schedule_id), pending)
         form = {'csrf': self.csrf, 'action': 'pull', 'revision': pending['revision'],
                 'remote_version': pending['remote_version']}
@@ -107,7 +107,7 @@ class CalendarSyncTests(ProductCase):
         self.assertEqual(response.status_code, 303)
         detail = self.http('GET', response.headers['location'])
         self.assertEqual(detail.status_code, 200)
-        for text in ('현재 일정', '오후 3:00–4:00', '통화 당시 합의', '오후 2:00–3:00', '1월 3일 오후 2시에 방문하겠습니다.'):
+        for text in ('현재 일정', '오후 3:00', '통화 당시 합의', '오후 2:00', '1월 3일 오후 2시에 방문하겠습니다.'):
             self.assertIn(text, detail.text)
         link = original['evidence'][0]
         self.assertIn(f'href="{link}"', detail.text)
@@ -131,31 +131,30 @@ class CalendarSyncTests(ProductCase):
                 schedule_id, _, _, _ = self.approved_schedule()
                 original = self.calendar(schedule_id)
                 path = f'/schedules/{schedule_id}/calendar?date=2030-01-03'
-                fields = {'title': '가상 방문', 'start': '2030-01-03T15:00', 'end': '2030-01-03T15:30'}
+                fields = {'title': '가상 방문', 'start': '2030-01-03T15:00'}
                 edit = {'csrf': self.csrf, 'action': 'edit', 'revision': original['revision'],
                         'remote_version': original['remote_version']} | fields
                 self.assertIn('일정 수정', self.http('GET', path + '&edit=1').text)
-                invalid = self.http('POST', path, data=edit | {'end': '2030-01-03T14:30'})
+                invalid = self.http('POST', path, data=edit | {'start': '2030-02-30T14:30'})
                 self.assertEqual(invalid.status_code, 409)
-                self.assertIn('value="2030-01-03T14:30"', invalid.text)
+                self.assertIn('value="2030-02-30T14:30"', invalid.text)
                 self.assertEqual(self.calendar(schedule_id), original)
 
-                remote_fields = {'title': '모의 원격 <변경>', 'start': '2030-01-03T16:00:00+09:00',
-                                 'end': '2030-01-03T16:30:00+09:00'}
+                remote_fields = {'title': '모의 원격 <변경>', 'start': '2030-01-03T16:00:00+09:00'}
                 self.remote_change(original, 'edit', **remote_fields)
                 pending = self.calendar(schedule_id)
                 conflict = self.http('POST', path, data=edit)
                 self.assertEqual(conflict.status_code, 409)
-                for text in ('일정 변경 충돌', '오후 3:00–3:30', '오후 4:00–4:30', '모의 원격 &lt;변경&gt;'):
+                for text in ('일정 변경 충돌', '오후 3:00', '오후 4:00', '모의 원격 &lt;변경&gt;'):
                     self.assertIn(text, conflict.text)
                 self.assertEqual(self.calendar(schedule_id), pending)
                 resolve = edit | {'action': 'resolve', 'draft': 'yes', 'remote_version': pending['remote_version']}
                 self.assertEqual(self.http('POST', path, data=resolve).status_code, 409)
-                self.remote_change(pending, 'edit', **(remote_fields | {'end': '2030-01-03T17:00:00+09:00'}))
+                self.remote_change(pending, 'edit', **(remote_fields | {'start': '2030-01-03T17:00:00+09:00'}))
                 latest = self.calendar(schedule_id)
                 stale = self.http('POST', path, data=resolve | {'choice': choice})
                 self.assertEqual(stale.status_code, 409)
-                self.assertIn('오후 4:00–5:00', stale.text)
+                self.assertIn('오후 5:00', stale.text)
                 self.assertEqual(self.calendar(schedule_id), latest)
                 resolved = self.http('POST', path, data=resolve | {'choice': choice, 'remote_version': latest['remote_version']})
                 self.assertEqual(resolved.status_code, 303)
@@ -165,10 +164,10 @@ class CalendarSyncTests(ProductCase):
                 self.assertEqual(merged['agreement'], original['agreement'])
                 expected = fields['start'] + '+09:00' if choice == 'local' else latest['remote']['start_at']
                 self.assertEqual(datetime.fromisoformat(merged['current']['start_at']), datetime.fromisoformat(expected))
-                stale_invalid = self.http('POST', path, data=edit | {'end': '2030-01-03T10:00'})
+                stale_invalid = self.http('POST', path, data=edit | {'start': '2030-02-30T10:00'})
                 self.assertEqual(stale_invalid.status_code, 409)
                 self.assertIn('일정이 다시 변경됐어요.', stale_invalid.text)
-                self.assertNotIn('value="2030-01-03T10:00"', stale_invalid.text)
+                self.assertNotIn('value="2030-02-30T10:00"', stale_invalid.text)
 
     def test_linked_web_persisted_conflict_can_be_deferred_or_import_a_deletion(self):
         schedule_id, _, review, _ = self.approved_schedule()
@@ -238,15 +237,13 @@ class CalendarSyncTests(ProductCase):
         self.assertEqual(changed['remote_version'], original['remote_version'] + 1)
         self.assertEqual(changed['current'], changed['remote'])
         self.assertEqual(changed['current']['title'], LOCAL_EDIT['title'])
-        for field in ('start', 'end'):
-            with self.subTest(field=field):
-                expected = datetime.fromisoformat(LOCAL_EDIT[field] + '+09:00')
-                self.assertEqual(datetime.fromisoformat(changed['remote'][f'{field}_at']), expected)
+        expected = datetime.fromisoformat(LOCAL_EDIT['start'] + '+09:00')
+        self.assertEqual(datetime.fromisoformat(changed['remote']['start_at']), expected)
+        self.assertNotIn('end_at', changed['remote'])
         self.assertEqual(changed['agreement'], original['agreement'])
         self.assertEqual(self.current_schedule(schedule_id)['title'], LOCAL_EDIT['title'])
         self.assertEqual(self.applied(changed, 'edit', **LOCAL_EDIT), changed)
-        same_remote = {'title': LOCAL_EDIT['title'],
-                       'start': LOCAL_EDIT['start'] + '+09:00', 'end': LOCAL_EDIT['end'] + '+09:00'}
+        same_remote = {'title': LOCAL_EDIT['title'], 'start': LOCAL_EDIT['start'] + '+09:00'}
         self.remote_change(changed, 'edit', **same_remote)
         self.assertEqual(self.calendar(schedule_id), changed)
         with self.assertRaises(Conflict):
@@ -480,7 +477,7 @@ class CalendarSyncTests(ProductCase):
         for invalid in (
                 {'remote_version': '-1'}, {'revision': '9000000000000000000000000'},
                 {'title': ' '}, {'start': '2030-01-04T23:59:59+09:00'},
-                {'end': LOCAL_EDIT['start']}, {'end': ''}, {'resolve': 'unexpected'}):
+                {'end': LOCAL_EDIT['start']}, {'start': ''}, {'resolve': 'unexpected'}):
             with self.subTest(invalid=invalid):
                 response = self.sync(original, 'edit', **(LOCAL_EDIT | invalid))
                 self.assertEqual(response.status_code // 100, 4)

@@ -15,12 +15,13 @@ if (dueFields) {
 
 const clearDue = document.querySelector("[data-clear-due]");
 if (clearDue) {
-  const due = document.getElementById(clearDue.dataset.clearDue);
-  const update = () => { clearDue.hidden = !due.value; };
-  due.addEventListener("input", update);
+  const fields = document.getElementById(clearDue.dataset.clearDue);
+  const inputs = [...fields.querySelectorAll("input")];
+  const update = () => { clearDue.hidden = !inputs.some(input => input.value); };
+  fields.addEventListener("input", update);
   clearDue.addEventListener("click", () => {
-    due.value = "";
-    due.focus();
+    inputs.forEach(input => { input.value = ""; });
+    inputs[0].focus();
     update();
   });
   update();

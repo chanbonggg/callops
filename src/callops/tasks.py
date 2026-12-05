@@ -1,6 +1,7 @@
 """Manage directly entered and call-approved tasks."""
 
 import re
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,40 +15,57 @@ from .common import Conflict, identifier
 from .schedule.service import checked_text, event_time
 
 
-TASK_FIELDS = 'id,title,due_at,status,revision,completed_at'
+TASK_FIELDS = 'id,title,due_at,due_date,status,revision,completed_at'
 TASK_TRANSITIONS = {'complete': (('OPEN',), 'DONE'), 'cancel': (('OPEN',), 'CANCELLED'),
                     'reopen': (('DONE', 'CANCELLED'), 'OPEN')}
 TEMPLATES = Jinja2Templates(directory=Path(__file__).with_name('task_templates'))
 WEEKDAYS = '월화수목금토일'
-INVALID_FIELDS = '제목은 1~160자이며 기한은 올바른 날짜와 시간으로 입력해 주세요.'
+DATE_INPUT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
+INVALID_FIELDS = '제목은 1~160자입니다. 기한은 날짜를 선택하고 필요하면 시각을 추가하세요.'
 
 
 class TaskNotFound(Exception):
     pass
 
 
+def parse_deadline(value, *, local=False):
+    if isinstance(value, str) and DATE_INPUT.fullmatch(value):
+        return None, date.fromisoformat(value)
+    return event_time(value, local=local), None
+
+
+def form_deadline(form):
+    if 'due_date' in form or 'due_time' in form:
+        day, clock = form.get('due_date', ''), form.get('due_time', '')
+        return f'{day}T{clock}' if clock else day
+    return form.get('due', '')
+
+
 def task_fields(form):
     try:
         title = checked_text(form.get('title'), 160, required=True)
-        due_at = event_time(form.get('due') or None, local=True)
+        day = form.get('due_date', '')
+        if day and not DATE_INPUT.fullmatch(day):
+            raise ValueError('Invalid deadline date')
+        due_at, due_date = parse_deadline(form_deadline(form) or None, local=True)
     except (ValueError, OverflowError):
         raise Conflict('INVALID_TASK_FIELDS') from None
-    return title, due_at
+    return title, due_at, due_date
 
 
 def create_task(service, form):
     request_id = identifier(form.get('request_id'))
     fields = task_fields(form)
     with service.transaction() as conn:
-        created = conn.execute(f'''INSERT INTO callops.tasks (id,request_id,title,due_at)
-            VALUES (%s,%s,%s,%s) ON CONFLICT (request_id) DO NOTHING RETURNING {TASK_FIELDS}''',
+        created = conn.execute(f'''INSERT INTO callops.tasks (id,request_id,title,due_at,due_date)
+            VALUES (%s,%s,%s,%s,%s) ON CONFLICT (request_id) DO NOTHING RETURNING {TASK_FIELDS}''',
                                (uuid4(), request_id, *fields)).fetchone()
         if created is not None:
             return created, True
         existing = conn.execute(f'''SELECT {TASK_FIELDS} FROM callops.tasks
             WHERE request_id=%s AND recording_id IS NULL AND deleted_at IS NULL AND revision=1''',
                                 (request_id,)).fetchone()
-        if existing is not None and (existing['title'], existing['due_at']) == fields:
+        if existing is not None and (existing['title'], existing['due_at'], existing['due_date']) == fields:
             return existing, False
         raise Conflict('TASK_REQUEST_CONFLICT')
 
@@ -68,7 +86,7 @@ def change_task(service, task_id, form):
         if current['revision'] != revision:
             raise Conflict('STALE_TASK')
         if action == 'edit':
-            row = conn.execute(f'''UPDATE callops.tasks SET title=%s,due_at=%s,revision=revision+1
+            row = conn.execute(f'''UPDATE callops.tasks SET title=%s,due_at=%s,due_date=%s,revision=revision+1
                 WHERE id=%s RETURNING {TASK_FIELDS}''', (*fields, task_id)).fetchone()
         elif action in TASK_TRANSITIONS:
             allowed, target = TASK_TRANSITIONS[action]
@@ -80,7 +98,7 @@ def change_task(service, task_id, form):
                                (target, service.clock() if target == 'DONE' else None, task_id)).fetchone()
         else:
             # Preserve the request ID so a delayed create cannot restore the task.
-            conn.execute('''UPDATE callops.tasks SET title=NULL,due_at=NULL,status=NULL,completed_at=NULL,
+            conn.execute('''UPDATE callops.tasks SET title=NULL,due_at=NULL,due_date=NULL,status=NULL,completed_at=NULL,
                 revision=revision+1,deleted_at=%s WHERE id=%s''', (service.clock(), task_id))
             return None
     return row
@@ -88,7 +106,7 @@ def change_task(service, task_id, form):
 
 def list_tasks(service, now):
     with service.transaction() as conn:
-        return conn.execute('''SELECT t.id,t.title,t.due_at,t.status,t.revision,t.completed_at,
+        return conn.execute('''SELECT t.id,t.title,t.due_at,t.due_date,t.status,t.revision,t.completed_at,
                 t.recording_id,f.id AS transcript_id,c.segment_ids
             FROM callops.tasks t
             LEFT JOIN callops.recordings r ON r.id=t.recording_id
@@ -98,20 +116,33 @@ def list_tasks(service, now):
                 AND f.available AND f.expires_at>%s
             WHERE t.deleted_at IS NULL AND (t.recording_id IS NULL OR
                 (r.classification_status='BUSINESS_APPROVED' AND r.deletion_state='NONE'))
-            ORDER BY t.status DESC,t.due_at NULLS LAST,t.id''', (now, now)).fetchall()
+            ORDER BY t.status DESC,COALESCE(t.due_at,(t.due_date+1)::timestamp AT TIME ZONE 'Asia/Seoul')
+                NULLS LAST,t.id''', (now, now)).fetchall()
 
 
-def due_label(value):
-    if value is None:
+def due_label(due_at, due_date):
+    if due_at is None and due_date is None:
         return '기한 없음'
-    local = value.astimezone(CALL_TIMEZONE)
+    local = due_date or due_at.astimezone(CALL_TIMEZONE)
+    label = f'{local.month}월 {local.day}일 {WEEKDAYS[local.weekday()]}'
+    if due_date is not None:
+        return label + '요일까지'
     clock = local.strftime('%H:%M:%S' if local.second else '%H:%M')
-    return f'{local.month}월 {local.day}일 {WEEKDAYS[local.weekday()]} · {clock}'
+    return f'{label} · {clock}'
+
+
+def due_input(row):
+    if row['due_date'] is not None:
+        return row['due_date'].isoformat()
+    if row['due_at'] is not None:
+        return row['due_at'].astimezone(CALL_TIMEZONE).replace(tzinfo=None).isoformat(timespec='seconds')
+    return ''
 
 
 def task_json(row):
     return {key: row[key] for key in TASK_FIELDS.split(',')} | {
         'id': str(row['id']), 'due_at': row['due_at'].isoformat() if row['due_at'] else None,
+        'due_date': row['due_date'].isoformat() if row['due_date'] else None,
         'completed_at': row['completed_at'].isoformat() if row['completed_at'] else None,
     }
 
@@ -134,15 +165,20 @@ def routes(service):
 
     def render(request, mode, status_code=200, **context):
         return TEMPLATES.TemplateResponse(request, 'tasks.html', {
-            'mode': mode, 'csrf': request.state.login['csrf'], 'due_label': due_label, **context,
+            'mode': mode, 'csrf': request.state.login['csrf'],
+            'due_label': due_label, 'form_deadline': form_deadline, **context,
         }, status_code=status_code)
 
     def render_list(request, form=None, error=None, status_code=200):
         now = service.clock()
         overdue_only = request.query_params.get('overdue') == '1'
         rows = list_tasks(service, now)
+        today = now.astimezone(CALL_TIMEZONE).date()
         for row in rows:
-            row['overdue'] = row['status'] == 'OPEN' and row['due_at'] is not None and row['due_at'] < now
+            row['overdue'] = row['status'] == 'OPEN' and (
+                (row['due_at'] is not None and row['due_at'] < now)
+                or (row['due_date'] is not None and row['due_date'] < today)
+            )
         if overdue_only:
             rows = [row for row in rows if row['overdue']]
         if form is None:
@@ -176,9 +212,7 @@ def routes(service):
                     WHERE id=%s AND deleted_at IS NULL''', (task_id,)).fetchone()
             if row is None:
                 return render(request, 'notice', 404, message='이 할 일을 찾을 수 없어요.')
-            due = row['due_at']
-            form = {'title': row['title'], 'revision': row['revision'],
-                    'due': due.astimezone(CALL_TIMEZONE).replace(tzinfo=None).isoformat(timespec='seconds') if due else ''}
+            form = {'title': row['title'], 'revision': row['revision'], 'due': due_input(row)}
             mode = 'delete' if request.query_params.get('delete') == '1' else 'edit'
             return render(request, mode, task_id=task_id, form=form, task_status=row['status'])
 

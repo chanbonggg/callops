@@ -53,6 +53,25 @@ AGREEMENT = ("B", "네, 그 시간으로 합의합니다.")
 
 
 class AnalyzerTests(unittest.TestCase):
+    def test_worker_submits_confirmed_single_time_and_date_only_deadline(self):
+        turns = transcript(
+            ("A", "2026년 9월 26일 토요일 오후 8시에 만나요."),
+            ("B", "네. 저는 이번 주 금요일까지 메일을 보내겠습니다."),
+            call_started_at="2026-09-21T09:00:00+09:00",
+        )
+        self.chat.return_value = response(
+            [1, 2], events=[event([1, 2], date="2026년 9월 26일 토요일", time="오후 8시")],
+            tasks=[{"title": "메일 보내기", "status": "confirmed", "deadline_text": "이번 주 금요일까지",
+                    "assignee_segment_id": 2, "segment_ids": [2]}],
+        )
+        result = analyzer.analyze_transcript(turns).result
+        output = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
+        meeting, = output["events"]
+        self.assertEqual((meeting["confirmed"], meeting["start"]), (True, "2026-09-26T20:00:00+09:00"))
+        self.assertNotIn("end", meeting)
+        self.assertEqual(output["tasks"][0]["due_at"], "2026-09-25")
+        self.assertEqual(output["needs_review"], [])
+
     def test_adjacent_acceptance_is_cited_for_the_responsible_speaker(self):
         self.chat.return_value = response([1, 2], tasks=[{
             "title": "통계 전달", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
@@ -434,7 +453,7 @@ class AnalyzerTests(unittest.TestCase):
                 result = analyzer.analyze_transcript(turns).result
                 actual = result.events[0].model_dump(mode="json")
                 self.assertEqual((actual["start_at"], actual["end_at"]), (start, end))
-                self.assertEqual(bool(result.needs_review), end is None)
+                self.assertEqual(bool(result.needs_review), start is None)
 
     def test_task_owner_is_taken_from_the_cited_turn(self):
         turns = transcript(
@@ -517,8 +536,8 @@ class AnalyzerTests(unittest.TestCase):
 
     def test_dense_evidence_preserves_review_without_approvable_times(self):
         turns = transcript(
-            ("A", T01[1] + " 첫 안건을 검토합니다." * 68),
-            ("B", "네, 방금 회의는 취소하겠습니다. 제가 표를 드리겠습니다." + " 두 번째 안건입니다." * 80),
+            ("A", T01[1] + " 첫 안건을 검토합니다." * 100),
+            ("B", "네, 방금 회의는 취소하겠습니다. 제가 표를 드리겠습니다." + " 두 번째 안건입니다." * 105),
         )
         task = {"title": "표 전달", "status": "confirmed", "deadline_text": None,
                 "assignee_segment_id": 2, "segment_ids": [2]}
@@ -529,12 +548,14 @@ class AnalyzerTests(unittest.TestCase):
         chunk_budget = analyzer.byte_size(analyzer.load_system_prompt()) + max(
             analyzer.byte_size(analyzer.transcript_content([s])) for s in turns.segments
         )
+        self.assertLess(chunk_budget, analyzer.byte_size(analyzer.load_merge_prompt())
+                        + analyzer.byte_size(analyzer.transcript_content(turns.segments)))
         with patch.object(analyzer, "PROMPT_BUDGET", chunk_budget):
             result = analyzer.analyze_transcript(turns).result
         output = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
         self.assertEqual(self.chat.call_count, 2)
         self.assertIn("구간별 요약", output["summary"]["text"])
-        self.assertEqual([item["end"] for item in output["events"]], [None])
+        self.assertEqual([item["confirmed"] for item in output["events"]], [False])
         self.assertEqual(output["tasks"], [])
         self.assertTrue(any(row["segment_ids"] == [2] and "표 전달" in row["reason"]
                             for row in output["needs_review"]))
@@ -693,7 +714,7 @@ class AnalyzerTests(unittest.TestCase):
         payload = analysis_payload(result, model=analyzer.MODEL_NAME, prompt=analyzer.PROMPT_VERSION, elapsed=1)
         self.assertEqual(payload["events"][0]["segment_ids"], [5])
         self.assertIsNone(payload["events"][0]["start"])
-        self.assertIsNone(payload["events"][0]["end"])
+        self.assertFalse(payload["events"][0]["confirmed"])
         self.assertEqual(payload["tasks"], [{"title": "표 전달", "due_at": None, "segment_ids": [4]}])
         envelope = dict(payload, schema_version=2, synthetic=False, input_artifact_version=1, input_sha256="0" * 64,
                         job_id="00000000-0000-0000-0000-000000000001",

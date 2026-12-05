@@ -12,18 +12,17 @@ from starlette.templating import Jinja2Templates
 
 from ..calls.service import CALL_TIMEZONE
 from ..common import Conflict
-from .calendar import (change_linked_calendar, linked_calendar, linked_calendar_json, send_schedule,
-                       sync_fields, sync_status)
+from .calendar import (change_linked_calendar, linked_calendar, linked_calendar_json, send_schedule, sync_status)
 from .manual import change_manual_schedule, create_manual_schedule, get_manual_schedule
-from .service import change_candidate, list_schedules, review_candidates
+from .service import change_candidate, list_schedules, review_candidates, schedule_fields
 
 
 TEMPLATES = Jinja2Templates(directory=Path(__file__).with_name('templates'))
 FORM_ERRORS = {
-    'INVALID_SCHEDULE_FIELDS': '제목과 시각을 확인하세요. 종료는 시작보다 늦어야 합니다.',
+    'INVALID_SCHEDULE_FIELDS': '제목과 약속 날짜·시각을 확인하세요.',
     'STALE_SCHEDULE_CANDIDATE': '다른 화면에서 후보가 바뀌었습니다. 아래 최신 내용을 확인하세요.',
     'SCHEDULE_ALREADY_DECIDED': '이미 결정된 후보입니다. 내용을 바꾸려면 수정한 뒤 다시 검토하세요.',
-    'SCHEDULE_TIMES_REQUIRED': '승인하려면 시작과 종료 시각을 모두 저장하세요.',
+    'SCHEDULE_TIMES_REQUIRED': '승인하려면 약속 시각을 확인하고 저장하세요.',
     'PAST_SCHEDULE_CONFIRMATION': '이미 시작 시각이 지났습니다. 아래에서 확인한 뒤 승인하세요.',
     'INPUT_CORRUPT': '전사 근거를 확인할 수 없어 승인하지 않았습니다.',
     'INPUT_MISSING': '전사 근거를 확인할 수 없어 승인하지 않았습니다.',
@@ -68,12 +67,8 @@ def month_view(rows, selected):
     by_day = defaultdict(list)
     for row in rows:
         start = row['start_at'].astimezone(CALL_TIMEZONE)
-        end = row['end_at'].astimezone(CALL_TIMEZONE)
-        # An event ending at midnight does not occupy the new day.
-        last_day = (end - timedelta(microseconds=1)).date()
-        event = row | {'start': start, 'end': end}
-        for ordinal in range(max(first, start.date()).toordinal(), min(last, last_day).toordinal() + 1):
-            by_day[date.fromordinal(ordinal)].append(event)
+        if first <= start.date() <= last:
+            by_day[start.date()].append(row | {'start': start})
 
     cells = []
     for y, m, d, weekday in Calendar(SUNDAY).itermonthdays4(year, month):
@@ -99,40 +94,29 @@ def schedule_json(row):
                 for segment in agreement['segment_ids']] if agreement else []
     status = (row['delivery_status'] or 'NOT_SENT') if from_call else None
     return {'id': str(row['id']), 'source': row['source'], 'title': row['title'], 'revision': row['revision'],
-            'start_at': row['start_at'].isoformat(), 'end_at': row['end_at'].isoformat(), 'evidence': evidence,
+            'start_at': row['start_at'].isoformat(), 'evidence': evidence,
             'candidate_id': str(row['candidate_id']) if row.get('candidate_id') else None,
             'approval_revision': row.get('approved_revision'), 'sendable': row.get('sendable', False),
-            'agreement': {field: agreement[field] for field in ('title', 'start_at', 'end_at')} if agreement else None,
+            'agreement': {field: agreement[field] for field in ('title', 'start_at')} if agreement else None,
             'calendar_status': status, 'calendar_revision': row.get('delivery_revision'),
             'calendar_event_id': str(row['id']) if status == 'SUCCEEDED' else None}
 
 
 def schedule_form(row):
-    form = {'title': row['title'], 'revision': row['revision']}
-    for field in ('start', 'end'):
-        local = row[f'{field}_at'].astimezone(CALL_TIMEZONE)
-        form[field] = local.replace(tzinfo=None).isoformat(timespec='seconds' if local.second else 'minutes')
-    return form
+    local = row['start_at'].astimezone(CALL_TIMEZONE)
+    start = local.replace(tzinfo=None).isoformat(timespec='seconds' if local.second else 'minutes')
+    return {'title': row['title'], 'revision': row['revision'], 'start': start}
 
 
-def local_slot(title, start, end):
+def local_slot(title, start):
     if title is None:
         return None
-    start, end = (value.astimezone(CALL_TIMEZONE) for value in (start, end))
-
-    def clock(value):
-        fmt = ':%M:%S' if value.second else ':%M'
-        return f'{value.hour % 12 or 12}{value.strftime(fmt)}'
-
-    start_period, end_period = ('오전' if value.hour < 12 else '오후' for value in (start, end))
-    end_label = clock(end)
-    if start.date() != end.date():
-        end_label = f'{end.year}년 {end.month}월 {end.day}일 {end_period} {end_label}'
-    elif start_period != end_period:
-        end_label = f'{end_period} {end_label}'
+    start = start.astimezone(CALL_TIMEZONE)
+    period = '오전' if start.hour < 12 else '오후'
+    clock = start.strftime(':%M:%S' if start.second else ':%M')
     return {'title': title, 'day': start.date(),
             'date_label': f'{start.year}년 {start.month}월 {start.day}일 {WEEKDAYS[start.weekday()]}요일',
-            'time_label': f'{start_period} {clock(start)}–{end_label}',
+            'time_label': f'{period} {start.hour % 12 or 12}{clock}',
             'start': start.isoformat()}
 
 
@@ -205,7 +189,7 @@ def routes(service, owner):
                     if action == 'resolve' and choice in ('local', 'remote'):
                         if choice == 'local' and form.get('draft') != 'yes':
                             fields = schedule_form(row) if row['deleted_at'] is None else {}
-                            submission = form | {key: fields.get(key, '') for key in ('title', 'start', 'end')}
+                            submission = form | {key: fields.get(key, '') for key in ('title', 'start')}
                         else:
                             submission = form
                         submission = submission | {'action': 'edit' if choice == 'local' else 'pull', 'resolve': 'yes'}
@@ -229,7 +213,7 @@ def routes(service, owner):
                             and sync_status(row) in ('remote_changed', 'conflict')
                             and (action == 'edit' or form.get('draft') == 'yes')):
                         try:
-                            draft = local_slot(*sync_fields(form, local=True))
+                            draft = local_slot(*schedule_fields(form))
                         except Conflict:
                             pass  # A stale remote selection may also contain an obsolete edit draft.
                         else:
@@ -249,11 +233,10 @@ def routes(service, owner):
         context = {}
         if row:
             status = sync_status(row)
-            current = local_slot(row['title'], row['start_at'], row['end_at'])
-            remote = local_slot(row['remote_title'], row['remote_start_at'], row['remote_end_at'])
+            current = local_slot(row['title'], row['start_at'])
+            remote = local_slot(row['remote_title'], row['remote_start_at'])
             agreement = row['agreement']
-            agreement_slot = local_slot(agreement['title'], datetime.fromisoformat(agreement['start_at']),
-                                        datetime.fromisoformat(agreement['end_at'])) if agreement else None
+            agreement_slot = local_slot(agreement['title'], datetime.fromisoformat(agreement['start_at'])) if agreement else None
             mode = 'detail'
             if draft or (status == 'conflict' and (request.method == 'POST' or request.query_params.get('compare') == '1')):
                 mode = 'conflict'
