@@ -1,10 +1,29 @@
 from datetime import datetime, timezone
+from unittest import TestCase
 from unittest.mock import patch
 
 import psycopg
 
-from callops.calls.receive import receive_completed
+from callops.calls.receive import galaxy_counterparty, receive_completed
 from tests.support import ProductCase
+
+
+class GalaxyFilenameTests(TestCase):
+    def test_names_numbers_and_unrecognized_filenames(self):
+        for stem, expected in (
+            ('통화 녹음 가상_거래처_261205_123456', '가상_거래처'),
+            ('통화 녹음 01000000000_261205_123456', '01000000000'),
+            ('통화 녹음 가상 거래처 261205_123456', '가상 거래처'),
+            ('통화 녹음 261205_123456', None),
+            ('통화 녹음 20261205_261205_123456', None),
+            ('통화 녹음 발신번호표시제한_261205_123456', None),
+            ('통화 녹음 가상 거래처_261132_123456', None),
+            ('통화 녹음 가상\n거래처_261205_123456', None),
+            ('통화 녹음 ' + '가' * 101 + '_261205_123456', None),
+            ('가상 거래처_261205_123456', None),
+        ):
+            with self.subTest(stem=stem):
+                self.assertEqual(galaxy_counterparty(stem), expected)
 
 
 class DirectReceiveTests(ProductCase):
@@ -61,3 +80,40 @@ class DirectReceiveTests(ProductCase):
         self.assertEqual(receive_completed(self.service), (0, 0))
         self.assertTrue(ignored.is_symlink())
         self.assertFalse(completed.exists())
+
+    def test_galaxy_party_appears_before_classification_and_survives_receive_retry(self):
+        filename = '통화 녹음 가상 거래처_261205_123456.wav'
+        completed = self.drop / filename
+        data = self.wav()
+        completed.write_bytes(data)
+        self.now = datetime.fromtimestamp(completed.stat().st_ctime, timezone.utc)
+        self.advance(seconds=11)
+        with patch.object(self.service, 'ingest', side_effect=psycopg.OperationalError):
+            with self.assertRaises(psycopg.OperationalError):
+                receive_completed(self.service)
+        self.assertFalse(completed.exists())
+        self.assertEqual(receive_completed(self.service), (1, 0))
+        recording = str(self.service.list_recordings(counterparty='가상 거래처')[0]['id'])
+        self.recordings.append(recording)
+        self.assertEqual(self.jobs(recording), [])
+        self.assertEqual(list(self.service.safe_path('sync-inbox').glob('*.counterparty')), [])
+        csrf = self.login()
+        for url in ('/', f'/recordings/{recording}'):
+            page = self.http('GET', url).text
+            self.assertIn('가상 거래처', page)
+            self.assertNotIn(filename, page)
+        detail = f'/recordings/{recording}'
+        self.assertNotIn('name="counterparty"', self.http('GET', detail).text)
+        response = self.http('POST', detail + '/classify', data={
+            'csrf': csrf, 'decision': 'BUSINESS_APPROVED', 'call_started_at': '2026-12-05T12:34:56',
+        })
+        self.assertEqual(response.status_code, 302)
+        duplicate = self.drop / '통화 녹음 다른 이름_261205_123456.wav'
+        duplicate.write_bytes(data)
+        self.now = datetime.fromtimestamp(duplicate.stat().st_ctime, timezone.utc)
+        self.advance(seconds=11)
+        self.assertEqual(receive_completed(self.service), (1, 0))
+        self.assertEqual(self.row(recording)['counterparty'], '가상 거래처')
+        self.assertTrue(self.row(recording)['call_time_trusted'])
+        self.assertEqual([job['stage'] for job in self.jobs(recording)], ['STT'])
+        self.assertEqual(self.service.list_recordings(counterparty='다른 이름'), [])

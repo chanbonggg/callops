@@ -92,7 +92,6 @@
 <form class="card" id="call-metadata" method="post" action="{{ recording_url }}/metadata">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <h2>통화 정보</h2>
-  <label>통화 상대 <input name="counterparty" maxlength="100" value="{{ form.get('counterparty', '') if form else (row.counterparty or '') }}"></label>
   {% set local = row.call_started_at.astimezone(call_timezone) if row.call_started_at else none %}
   <label>실제 통화 시각 · 한국 시간
     <input type="datetime-local" step="1" name="call_started_at"

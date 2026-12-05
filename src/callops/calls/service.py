@@ -127,14 +127,14 @@ class Service:
         return self.safe_path('quarantine', str(row['storage_key']))
 
     def update_metadata(self, recording_id, counterparty, call_started_at):
-        name = counterparty_name(counterparty)
+        name = counterparty_name(counterparty) if counterparty is not None else None
         started = parse_call_time(call_started_at)
         with self.transaction() as conn:
             row = self.recording(conn, recording_id)
             if (row['classification_status'] not in ('PENDING', 'DEFERRED')
                     or row['deletion_state'] != 'NONE' or row['expires_at'] <= self.clock()):
                 raise Conflict('METADATA_LOCKED')
-            self.save_metadata(conn, row['id'], name, started)
+            self.save_metadata(conn, row['id'], row['counterparty'] if counterparty is None else name, started)
 
     @staticmethod
     def save_metadata(conn, recording_id, counterparty, started):
@@ -230,12 +230,14 @@ class Service:
         except (ValueError, UnicodeError, RecursionError):
             raise Conflict('INPUT_CORRUPT') from None
 
-    def ingest(self, name, completed_sha256):
+    def ingest(self, name, completed_sha256, *, counterparty=None):
         """Producer supplies a checksum only after closing its completed transfer.
 
         No directory watcher guesses completion from file size or age.
         """
         valid_hash(completed_sha256)
+        if counterparty is not None:
+            counterparty = counterparty_name(counterparty)
         source = self.safe_path('sync-inbox', name)
         if source.suffix.lower() == '.part':
             raise Conflict('TRANSFER_INCOMPLETE')
@@ -274,9 +276,10 @@ class Service:
                     target = self.safe_path('quarantine', str(key))
                     os.replace(part, target)
                     row = conn.execute('''INSERT INTO callops.recordings
-                        (id,sha256,size_bytes,storage_key,duration_seconds,received_at,expires_at)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
-                        (uuid4(), completed_sha256, size, key, duration, now, now + timedelta(hours=72))).fetchone()
+                        (id,sha256,size_bytes,storage_key,duration_seconds,received_at,expires_at,counterparty)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
+                        (uuid4(), completed_sha256, size, key, duration, now, now + timedelta(hours=72),
+                         counterparty)).fetchone()
                 # A verified transfer replaced any previous content at this path.
                 conn.execute('''UPDATE callops.receipts SET cleaned=true
                     WHERE source_name=%s AND recording_id<>%s AND NOT cleaned''', (name, row['id']))
@@ -313,7 +316,8 @@ class Service:
         if decision not in ('BUSINESS_APPROVED', 'PRIVATE_EXCLUDED'):
             raise Conflict('INVALID_DECISION')
         if metadata is not None and decision == 'BUSINESS_APPROVED':
-            metadata = counterparty_name(metadata[0]), parse_call_time(metadata[1])
+            name, started = metadata
+            metadata = counterparty_name(name) if name is not None else None, parse_call_time(started)
         self.maintain()
         with self.transaction() as conn:
             row = self.recording(conn, recording_id)
@@ -330,7 +334,9 @@ class Service:
                 if not self.audio_path(row).is_file():
                     raise Conflict('INPUT_MISSING')
                 if metadata is not None and row['classification_status'] != 'BUSINESS_APPROVED':
-                    self.save_metadata(conn, row['id'], *metadata)
+                    counterparty, started = metadata
+                    self.save_metadata(conn, row['id'],
+                                       row['counterparty'] if name is None else counterparty, started)
             conn.execute('UPDATE callops.recordings SET classification_status=%s WHERE id=%s', (decision, row['id']))
             conn.execute('INSERT INTO callops.classification_events VALUES (%s,%s,%s,%s)',
                          (uuid4(), row['id'], decision, now))

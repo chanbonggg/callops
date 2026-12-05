@@ -3,15 +3,37 @@
 import hashlib
 import re
 import stat
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from ..common import Conflict
+from .service import counterparty_name
 
 
 AUDIO_EXTENSIONS = {'.wav', '.m4a', '.mp3', '.amr'}
 RECEIVED_NAME = re.compile(r'sftp-[0-9a-f]{32}\.(?:wav|m4a|mp3|amr)\Z')
+GALAXY_STEM = re.compile(r'통화 녹음 (.+)[_ ]([0-9]{6}_[0-9]{6})\Z')
+PHONE_NUMBER = re.compile(r'\+?[0-9]{9,15}|0[0-9]{1,2}[- ][0-9]{3,4}[- ][0-9]{4}')
+COUNTERPARTY_SUFFIX = '.counterparty'
 REJECTED_TRANSFER = {'INVALID_AUDIO', 'UNSUPPORTED_AUDIO_FORMAT', 'TRANSFER_INCOMPLETE'}
+
+
+def galaxy_counterparty(stem):
+    match = GALAXY_STEM.fullmatch(stem)
+    if match is None:
+        return None
+    value, stamp = match.groups()
+    value = value.strip()
+    try:
+        datetime.strptime(stamp, '%y%m%d_%H%M%S')
+        if (not value.isprintable() or any(char in value for char in '/\\:')
+                or value in {'발신번호 표시제한', '발신번호표시제한'}):
+            return None
+        if PHONE_NUMBER.fullmatch(value) or any(char.isalpha() for char in value):
+            return counterparty_name(value)
+    except (ValueError, Conflict):
+        return None
+    return None
 
 
 def receive_completed(service):
@@ -37,7 +59,13 @@ def receive_completed(service):
                 extension = path.suffix.lower()
                 if (not path.name.startswith('.') and extension in AUDIO_EXTENSIONS
                         and info.st_ctime <= ready_before):
-                    path.rename(inbox / f'sftp-{uuid4().hex}{extension}')
+                    name = f'sftp-{uuid4().hex}{extension}'
+                    counterparty = galaxy_counterparty(path.stem)
+                    if counterparty:
+                        # Keep the derived value available if ingest has to resume after the rename.
+                        with (inbox / (name + COUNTERPARTY_SUFFIX)).open('x', encoding='utf-8') as metadata:
+                            metadata.write(counterparty)
+                    path.rename(inbox / name)
             except FileNotFoundError:
                 # The SFTP client may have just published or discarded a temp name.
                 continue
@@ -48,15 +76,25 @@ def receive_completed(service):
             UNION
             SELECT source_name FROM callops.rejected_receipts WHERE source_name=ANY(%s)
             """, (names, names)).fetchall()
-    known = {row['source_name'] for row in recorded}
+        known = {row['source_name'] for row in recorded}
+        pending = set(names) - known
+        for metadata in inbox.glob('sftp-*' + COUNTERPARTY_SUFFIX):
+            name = metadata.name.removesuffix(COUNTERPARTY_SUFFIX)
+            if RECEIVED_NAME.fullmatch(name) and name not in pending:
+                metadata.unlink(missing_ok=True)
 
-    for name in sorted(set(names) - known):
+    for name in sorted(pending):
         path = service.safe_path('sync-inbox', name)
+        metadata = service.safe_path('sync-inbox', name + COUNTERPARTY_SUFFIX)
         try:
+            try:
+                counterparty = counterparty_name(metadata.read_text(encoding='utf-8'))
+            except (FileNotFoundError, UnicodeError, Conflict):
+                counterparty = None
             with path.open('rb') as audio:
                 size = path.stat().st_size
                 checksum = hashlib.file_digest(audio, 'sha256').hexdigest() if 0 < size <= service.MAX_AUDIO else '0' * 64
-            service.ingest(name, checksum)
+            service.ingest(name, checksum, counterparty=counterparty)
         except FileNotFoundError:
             continue
         except Conflict as error:
@@ -65,4 +103,5 @@ def receive_completed(service):
             rejected += 1
         else:
             accepted += 1
+        metadata.unlink(missing_ok=True)
     return accepted, rejected

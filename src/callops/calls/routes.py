@@ -75,7 +75,7 @@ def routes(service, queue):
         form = request.state.form
         recording_id = request.path_params['recording_id']
         try:
-            service.update_metadata(recording_id, form.get('counterparty', ''), form.get('call_started_at', ''))
+            service.update_metadata(recording_id, form.get('counterparty'), form.get('call_started_at', ''))
         except Conflict as exc:
             error = METADATA_ERRORS.get(str(exc))
             if error is None:
@@ -180,8 +180,8 @@ def routes(service, queue):
         recording_id, form = request.path_params['recording_id'], request.state.form
         decision = form.get('decision')
         metadata = None
-        if {'counterparty', 'call_started_at'} <= form.keys():
-            metadata = form['counterparty'], form['call_started_at']
+        if 'call_started_at' in form:
+            metadata = form.get('counterparty'), form['call_started_at']
         try:
             service.classify(recording_id, decision, metadata=metadata,
                              unclassified_only=form.get('unclassified_only') == '1')
