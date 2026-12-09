@@ -12,14 +12,16 @@ from .service import counterparty_name
 
 AUDIO_EXTENSIONS = {'.wav', '.m4a', '.mp3', '.amr'}
 RECEIVED_NAME = re.compile(r'sftp-[0-9a-f]{32}\.(?:wav|m4a|mp3|amr)\Z')
-GALAXY_STEM = re.compile(r'통화 녹음 (.+)[_ ]([0-9]{6}_[0-9]{6})\Z')
+GALAXY_STEM = re.compile(r'(.+)[_ ]([0-9]{6}_[0-9]{6})\Z')
 PHONE_NUMBER = re.compile(r'\+?[0-9]{9,15}|0[0-9]{1,2}[- ][0-9]{3,4}[- ][0-9]{4}')
 COUNTERPARTY_SUFFIX = '.counterparty'
 REJECTED_TRANSFER = {'INVALID_AUDIO', 'UNSUPPORTED_AUDIO_FORMAT', 'TRANSFER_INCOMPLETE'}
 
 
 def galaxy_counterparty(stem):
-    match = GALAXY_STEM.fullmatch(stem)
+    if not stem.startswith('통화 '):
+        return None
+    match = GALAXY_STEM.fullmatch(stem.removeprefix('통화 ').removeprefix('녹음 '))
     if match is None:
         return None
     value, stamp = match.groups()

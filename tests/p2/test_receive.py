@@ -14,6 +14,9 @@ class GalaxyFilenameTests(TestCase):
             ('통화 녹음 가상_거래처_261205_123456', '가상_거래처'),
             ('통화 녹음 01000000000_261205_123456', '01000000000'),
             ('통화 녹음 가상 거래처 261205_123456', '가상 거래처'),
+            ('통화 01000000000_261209_225637', '01000000000'),
+            ('통화 가상 거래처_261209_225637', '가상 거래처'),
+            ('통화 261209_225637', None),
             ('통화 녹음 261205_123456', None),
             ('통화 녹음 20261205_261205_123456', None),
             ('통화 녹음 발신번호표시제한_261205_123456', None),
@@ -82,7 +85,7 @@ class DirectReceiveTests(ProductCase):
         self.assertFalse(completed.exists())
 
     def test_galaxy_party_appears_before_classification_and_survives_receive_retry(self):
-        filename = '통화 녹음 가상 거래처_261205_123456.wav'
+        filename = '통화 가상 거래처_261205_123456.wav'
         completed = self.drop / filename
         data = self.wav()
         completed.write_bytes(data)
