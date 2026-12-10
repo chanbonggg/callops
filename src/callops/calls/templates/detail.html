@@ -235,7 +235,18 @@
 </section>
 {% if row.classification_status == 'BUSINESS_APPROVED' %}
 <section class="card">
-  <h2>할 일 후보</h2>
+  <div class="call-heading">
+    <h2>할 일 후보</h2>
+    {% if pending_tasks %}<span class="count schedule-pending">승인 대기</span>{% endif %}
+  </div>
+  {% if pending_tasks %}
+  {% set first = pending_tasks[0] %}
+  <p class="hint">{{ first.title }}
+    {%- if first.due_at or first.due_date %} · {{ due_label(first.due_at, first.due_date) }}{% endif %}
+    {%- if pending_tasks|length > 1 %} 외 {{ pending_tasks|length - 1 }}건{% endif %}</p>
+  {% elif processing and processing.get('ANALYSIS') and processing.ANALYSIS.status == 'SUCCEEDED' %}
+  <p class="hint">승인 대기 중인 할 일 후보가 없습니다.</p>
+  {% endif %}
   <a class="button secondary standalone" href="{{ recording_url }}/task-candidates">할 일 후보 검토</a>
 </section>
 {% endif %}

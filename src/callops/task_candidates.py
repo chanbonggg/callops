@@ -64,24 +64,40 @@ def related_tasks(conn, recording_id):
         ORDER BY deleted_at NULLS FIRST,id''', (recording_id,)).fetchall()
 
 
+def visible_task_candidates(service, conn, recording, transcript_id=None):
+    now = service.clock()
+    query = ACTIVE_CANDIDATES
+    params = (recording['id'], now, now)
+    if transcript_id is not None:
+        query += " AND c.transcript_id=%s AND c.status='PENDING'"
+        params += (transcript_id,)
+    rows = conn.execute(query + ' ORDER BY j.pipeline_version DESC,c.position', params).fetchall()
+    available = {}
+    for row in rows:
+        source = row['transcript_id']
+        if source not in available:
+            try:
+                read_evidence(service, conn, recording, source)
+            except Conflict:
+                available[source] = False
+            else:
+                available[source] = True
+    return [row for row in rows if available[row['transcript_id']]]
+
+
+def pending_task_candidates(service, recording_id, transcript_id):
+    with service.transaction() as conn:
+        recording = service.recording(conn, recording_id)
+        require_task_review(recording)
+        return visible_task_candidates(service, conn, recording, transcript_id)
+
+
 def review_task_candidates(service, recording_id):
     with service.transaction() as conn:
         recording = service.recording(conn, recording_id)
         require_task_review(recording)
-        now = service.clock()
-        rows = conn.execute(ACTIVE_CANDIDATES + ' ORDER BY j.pipeline_version DESC,c.position',
-                            (recording_id, now, now)).fetchall()
-        available = {}
-        for row in rows:
-            source = row['transcript_id']
-            if source not in available:
-                try:
-                    read_evidence(service, conn, recording, source)
-                except Conflict:
-                    available[source] = False
-                else:
-                    available[source] = True
-        return recording, [row for row in rows if available[row['transcript_id']]], related_tasks(conn, recording_id)
+        rows = visible_task_candidates(service, conn, recording)
+        return recording, rows, related_tasks(conn, recording_id)
 
 
 def decide_task_candidate(service, recording_id, form):
