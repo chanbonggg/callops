@@ -14,14 +14,14 @@ from ..calls.service import CALL_TIMEZONE
 from ..common import Conflict
 from .calendar import (change_linked_calendar, linked_calendar, linked_calendar_json, send_schedule, sync_status)
 from .manual import change_manual_schedule, create_manual_schedule, get_manual_schedule
-from .service import change_candidate, list_schedules, review_candidates, schedule_fields
+from .service import candidate_start, change_candidate, list_schedules, review_candidates, schedule_fields
 
 
 TEMPLATES = Jinja2Templates(directory=Path(__file__).with_name('templates'))
 FORM_ERRORS = {
     'INVALID_SCHEDULE_FIELDS': '제목과 약속 날짜·시각을 확인하세요.',
     'STALE_SCHEDULE_CANDIDATE': '다른 화면에서 후보가 바뀌었습니다. 아래 최신 내용을 확인하세요.',
-    'SCHEDULE_ALREADY_DECIDED': '이미 결정된 후보입니다. 내용을 바꾸려면 수정한 뒤 다시 검토하세요.',
+    'SCHEDULE_ALREADY_DECIDED': '이 후보는 이미 결정되었습니다. 최신 상태를 확인하세요.',
     'SCHEDULE_TIMES_REQUIRED': '승인하려면 약속 시각을 확인하고 저장하세요.',
     'PAST_SCHEDULE_CONFIRMATION': '이미 시작 시각이 지났습니다. 아래에서 확인한 뒤 승인하세요.',
     'INPUT_CORRUPT': '전사 근거를 확인할 수 없어 승인하지 않았습니다.',
@@ -121,22 +121,43 @@ def local_slot(title, start):
 
 
 def routes(service, owner):
-    def page(request, error=None):
+    def page(request, error=None, draft=None, confirm_past=False):
         recording, candidates = review_candidates(service, request.path_params['recording_id'])
+        now = service.clock()
+        for candidate in candidates:
+            pending = candidate['status'] in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION')
+            start, assumed_year = (candidate_start(candidate, recording, now) if pending
+                                   else (candidate['start_at'], False))
+            local = start.astimezone(CALL_TIMEZONE) if start else None
+            candidate.update(
+                form_title=candidate['title'],
+                form_start=local.strftime('%Y-%m-%dT%H:%M:%S' if local.second else '%Y-%m-%dT%H:%M') if local else '',
+                assumed_year=assumed_year, past=bool(start and start <= now), has_draft=False,
+            )
+            if (draft and candidate['id'] == request.path_params['candidate_id']
+                    and str(candidate['revision']) == draft.get('revision')
+                    and pending):
+                candidate.update(form_title=draft.get('title', ''), form_start=draft.get('start', ''),
+                                 assumed_year=False, past=confirm_past, has_draft=True)
         return TEMPLATES.TemplateResponse(request, 'review.html', {
             'recording': recording, 'candidates': candidates, 'csrf': request.state.login['csrf'],
-            'now': service.clock(), 'call_timezone': CALL_TIMEZONE, 'error': error,
+            'error': error,
         }, status_code=409 if error else 200)
 
     def submit(request):
         recording_id, candidate_id = request.path_params['recording_id'], request.path_params['candidate_id']
+        form = request.state.form
         try:
-            change_candidate(service, recording_id, candidate_id, owner, request.state.form)
+            change_candidate(service, recording_id, candidate_id, owner, form)
         except Conflict as error:
-            message = FORM_ERRORS.get(str(error))
+            code = str(error)
+            message = FORM_ERRORS.get(code)
             if message is None:
                 raise
-            return page(request, message)
+            draft = form if (form.get('action') == 'approve' and ('title' in form or 'start' in form)
+                             and code in ('INVALID_SCHEDULE_FIELDS', 'PAST_SCHEDULE_CONFIRMATION',
+                                          'INPUT_CORRUPT', 'INPUT_MISSING')) else None
+            return page(request, message, draft, code == 'PAST_SCHEDULE_CONFIRMATION')
         return RedirectResponse(f'/recordings/{recording_id}/schedule#candidate-{candidate_id}', status_code=303)
 
     def schedules(request, error=None):
@@ -288,6 +309,7 @@ def routes(service, owner):
         return TEMPLATES.TemplateResponse(request, 'manual.html', {
             'mode': mode, 'form': form or {}, 'error': error,
             'schedule_id': request.path_params.get('schedule_id'), 'csrf': request.state.login['csrf'],
+            'call_schedule': request.scope['route'].name == 'call_schedule_edit',
         }, status_code=status_code)
 
     def manual_new_page(request):
@@ -313,16 +335,18 @@ def routes(service, owner):
 
     def manual_item_page(request):
         schedule_id = request.path_params['schedule_id']
-        mode = 'delete' if request.scope['route'].name == 'manual_schedule_delete' else 'edit'
+        route = request.scope['route'].name
+        mode = 'delete' if route == 'manual_schedule_delete' else 'edit'
+        unlinked_call = route == 'call_schedule_edit'
         if request.method in ('GET', 'HEAD'):
-            row = get_manual_schedule(service, schedule_id)
+            row = get_manual_schedule(service, schedule_id, unlinked_call=unlinked_call)
             if row is None:
                 return manual_form(request, 'missing', error=MANUAL_CONFLICTS['MANUAL_SCHEDULE_NOT_FOUND'],
                                    status_code=404)
             return manual_form(request, mode, schedule_form(row))
         form = request.state.form
         try:
-            row = change_manual_schedule(service, schedule_id, form | {'action': mode})
+            row = change_manual_schedule(service, schedule_id, form | {'action': mode}, unlinked_call=unlinked_call)
         except Conflict as error:
             return manual_form_error(request, mode, form, error)
         destination = f"/schedules?date={row['start_at'].astimezone(CALL_TIMEZONE).date()}" if row else '/schedules'
@@ -332,6 +356,8 @@ def routes(service, owner):
             Route('/recordings/{recording_id:uuid}/schedule/{candidate_id:uuid}', submit, methods=['POST']),
             Route('/schedules', schedules), Route('/schedules/{candidate_id:uuid}/send', send, methods=['POST']),
             Route('/schedules/{schedule_id:uuid}/calendar', linked_page, methods=['GET', 'POST']),
+            Route('/schedules/{schedule_id:uuid}/edit', manual_item_page, methods=['GET', 'POST'],
+                  name='call_schedule_edit'),
             Route('/schedules/manual/new', manual_new_page, methods=['GET', 'POST']),
             Route('/schedules/manual/{schedule_id:uuid}', manual_item_page, methods=['GET', 'POST']),
             Route('/schedules/manual/{schedule_id:uuid}/delete', manual_item_page, methods=['GET', 'POST'],

@@ -32,10 +32,11 @@ customElements.define('call-transcript', class extends HTMLElement {
     }
 
     showSpeakerChoice(selected) {
+        this.dataset.selfSpeaker = selected;
         for (const label of this.querySelectorAll('[data-speaker-label]')) {
             const speaker = label.dataset.speakerLabel;
             label.textContent = selected
-                ? `${speaker === selected ? '나' : '상대방'} (${speaker})`
+                ? `${speaker === selected ? '본인' : '상대방'} (${speaker})`
                 : `화자 ${speaker}`;
         }
         for (const button of this.querySelectorAll('[data-speaker-choice]')) {

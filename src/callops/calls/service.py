@@ -139,8 +139,10 @@ class Service:
     @staticmethod
     def save_metadata(conn, recording_id, counterparty, started):
         conn.execute('''UPDATE callops.recordings
-            SET counterparty=%s,call_started_at=%s,call_time_source=%s,call_time_trusted=%s WHERE id=%s''',
-            (counterparty, started, 'USER_CONFIRMED' if started else None, started is not None, recording_id))
+            SET counterparty=%s,call_time_source=CASE
+                WHEN call_time_source='GALAXY_FILENAME' AND call_started_at=%s THEN call_time_source
+                ELSE %s END,call_started_at=%s,call_time_trusted=%s WHERE id=%s''',
+            (counterparty, started, 'USER_CONFIRMED' if started else None, started, started is not None, recording_id))
 
     def list_recordings(self, counterparty='', from_date='', to_date=''):
         clauses, values = recording_filters(counterparty, from_date, to_date)
@@ -230,7 +232,7 @@ class Service:
         except (ValueError, UnicodeError, RecursionError):
             raise Conflict('INPUT_CORRUPT') from None
 
-    def ingest(self, name, completed_sha256, *, counterparty=None):
+    def ingest(self, name, completed_sha256, *, counterparty=None, galaxy_started_at=None):
         """Producer supplies a checksum only after closing its completed transfer.
 
         No directory watcher guesses completion from file size or age.
@@ -276,10 +278,12 @@ class Service:
                     target = self.safe_path('quarantine', str(key))
                     os.replace(part, target)
                     row = conn.execute('''INSERT INTO callops.recordings
-                        (id,sha256,size_bytes,storage_key,duration_seconds,received_at,expires_at,counterparty)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
+                        (id,sha256,size_bytes,storage_key,duration_seconds,received_at,expires_at,counterparty,
+                         call_started_at,call_time_source,call_time_trusted)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
                         (uuid4(), completed_sha256, size, key, duration, now, now + timedelta(hours=72),
-                         counterparty)).fetchone()
+                         counterparty, galaxy_started_at, 'GALAXY_FILENAME' if galaxy_started_at else None,
+                         galaxy_started_at is not None)).fetchone()
                 # A verified transfer replaced any previous content at this path.
                 conn.execute('''UPDATE callops.receipts SET cleaned=true
                     WHERE source_name=%s AND recording_id<>%s AND NOT cleaned''', (name, row['id']))

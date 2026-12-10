@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from callops.calls.receive import galaxy_counterparty, receive_completed
+from callops.calls.receive import galaxy_metadata, receive_completed
 from tests.support import ProductCase
 
 
@@ -15,7 +15,8 @@ class GalaxyFilenameTests(TestCase):
             ('통화 녹음 01000000000_261205_123456', '01000000000'),
             ('통화 녹음 가상 거래처 261205_123456', '가상 거래처'),
             ('통화 01000000000_261209_225637', '01000000000'),
-            ('통화 가상 거래처_261209_225637', '가상 거래처'),
+            ('통화 가상_거래처 A_261210_234500', '가상_거래처 A'),
+            ('통화 01000000000_261210_234500', '01000000000'),
             ('통화 261209_225637', None),
             ('통화 녹음 261205_123456', None),
             ('통화 녹음 20261205_261205_123456', None),
@@ -26,7 +27,13 @@ class GalaxyFilenameTests(TestCase):
             ('가상 거래처_261205_123456', None),
         ):
             with self.subTest(stem=stem):
-                self.assertEqual(galaxy_counterparty(stem), expected)
+                party, started = galaxy_metadata(stem)
+                self.assertEqual(party, expected)
+                if stem.endswith('261210_234500'):
+                    self.assertEqual(started, datetime(2026, 12, 10, 23, 45))
+        for stamp in ('261132_123456', '260229_123456', '261210_246000', '261210_234560'):
+            with self.subTest(stamp=stamp):
+                self.assertEqual(galaxy_metadata(f'통화 가상 거래처_{stamp}'), (None, None))
 
 
 class DirectReceiveTests(ProductCase):
@@ -85,11 +92,12 @@ class DirectReceiveTests(ProductCase):
         self.assertFalse(completed.exists())
 
     def test_galaxy_party_appears_before_classification_and_survives_receive_retry(self):
-        filename = '통화 가상 거래처_261205_123456.wav'
+        filename = '통화 가상 거래처_261210_234500.wav'
         completed = self.drop / filename
         data = self.wav()
         completed.write_bytes(data)
         self.now = datetime.fromtimestamp(completed.stat().st_ctime, timezone.utc)
+        self.now = max(self.now, datetime(2026, 12, 10, 15, 1, tzinfo=timezone.utc))
         self.advance(seconds=11)
         with patch.object(self.service, 'ingest', side_effect=psycopg.OperationalError):
             with self.assertRaises(psycopg.OperationalError):
@@ -98,6 +106,11 @@ class DirectReceiveTests(ProductCase):
         self.assertEqual(receive_completed(self.service), (1, 0))
         recording = str(self.service.list_recordings(counterparty='가상 거래처')[0]['id'])
         self.recordings.append(recording)
+        row = self.row(recording)
+        self.assertEqual(row['call_started_at'], datetime(2026, 12, 10, 14, 45, tzinfo=timezone.utc))
+        self.assertEqual(row['call_time_source'], 'GALAXY_FILENAME')
+        self.assertTrue(row['call_time_trusted'])
+        self.assertEqual(row['received_at'], self.now)
         self.assertEqual(self.jobs(recording), [])
         self.assertEqual(list(self.service.safe_path('sync-inbox').glob('*.counterparty')), [])
         csrf = self.login()
@@ -106,7 +119,9 @@ class DirectReceiveTests(ProductCase):
             self.assertIn('가상 거래처', page)
             self.assertNotIn(filename, page)
         detail = f'/recordings/{recording}'
-        self.assertNotIn('name="counterparty"', self.http('GET', detail).text)
+        page = self.http('GET', detail).text
+        self.assertNotIn('name="counterparty"', page)
+        self.assertIn('value="2026-12-10T23:45"', page)
         response = self.http('POST', detail + '/classify', data={
             'csrf': csrf, 'decision': 'BUSINESS_APPROVED', 'call_started_at': '2026-12-05T12:34:56',
         })
@@ -117,6 +132,25 @@ class DirectReceiveTests(ProductCase):
         self.advance(seconds=11)
         self.assertEqual(receive_completed(self.service), (1, 0))
         self.assertEqual(self.row(recording)['counterparty'], '가상 거래처')
+        self.assertEqual(self.row(recording)['call_started_at'], datetime(2026, 12, 5, 3, 34, 56, tzinfo=timezone.utc))
+        self.assertEqual(self.row(recording)['call_time_source'], 'USER_CONFIRMED')
         self.assertTrue(self.row(recording)['call_time_trusted'])
         self.assertEqual([job['stage'] for job in self.jobs(recording)], ['STT'])
         self.assertEqual(self.service.list_recordings(counterparty='다른 이름'), [])
+
+    def test_invalid_timestamp_and_legacy_metadata_do_not_prevent_receipt(self):
+        invalid = self.drop / '통화 01000000000_261210_250000.wav'
+        invalid.write_bytes(self.wav())
+        inbox = self.service.safe_path('sync-inbox')
+        name = 'sftp-' + 'b' * 32 + '.wav'
+        (inbox / name).write_bytes(self.wav())
+        (inbox / (name + '.counterparty')).write_text('이전 가상 상대', encoding='utf-8')
+        self.now = datetime.fromtimestamp(invalid.stat().st_ctime + 11, timezone.utc)
+        self.assertEqual(receive_completed(self.service), (2, 0))
+        with self.service.transaction() as conn:
+            rows = conn.execute('''SELECT r.* FROM callops.recordings r JOIN callops.receipts s
+                ON s.recording_id=r.id WHERE s.source_name=%s OR r.received_at=%s''',
+                                (name, self.now)).fetchall()
+        self.recordings.extend(str(row['id']) for row in rows)
+        self.assertCountEqual([row['counterparty'] for row in rows], [None, '이전 가상 상대'])
+        self.assertTrue(all(row['call_started_at'] is None for row in rows))

@@ -83,7 +83,8 @@ class QueueTests(ProductCase):
         page = self.http('GET', '/recordings/' + recording)
         self.assertEqual(page.status_code, 200)
         self.assertIn('합성 전사', page.text)
-        self.assertIn('#segment-1', page.text)
+        self.assertIn('id="segment-1"', page.text)
+        self.assertNotIn('근거 링크', page.text)
         # Restart the worker; analysis fetches the immutable server artifact.
         second = FakeWorker(self.http, self.tokens['one'], root, lambda: self.now).once()
         self.assertTrue(second['accepted'])

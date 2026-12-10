@@ -2,8 +2,10 @@ import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
+from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -11,8 +13,31 @@ from psycopg.types.json import Jsonb
 
 from callops.common import digest
 from callops.processing.fake_worker import FakeWorker
-from callops.schedule.service import store_candidates
+from callops.schedule.service import candidate_start, store_candidates
 from tests.support import ProductCase
+
+
+class CandidateStartTests(TestCase):
+    def test_year_precedence_and_ambiguous_dates(self):
+        now = datetime(2026, 12, 31, 15, tzinfo=timezone.utc)  # 2027 in Korea
+        recorded = datetime(2025, 12, 31, 15, tzinfo=timezone.utc)  # 2026 in Korea
+        for hint, stored, trusted, expected, inferred in (
+            ('12월 14일 오후 2시', None, True, '2026-12-14T05:00:00+00:00', False),
+            ('2028년 2월 29일 오전 12시', None, True, '2028-02-28T15:00:00+00:00', False),
+            ('12월 14일 오후 두 시 반', None, False, '2027-12-14T05:30:00+00:00', True),
+            ('12월 14일 오후 2시', recorded, True, recorded.isoformat(), False),
+            ('2월 29일 오후 2시', None, True, None, False),
+            ('12월 14일 오후 13시', None, True, None, False),
+            ('12월 14일 2시', None, True, None, False),
+            ('12월 14일', None, True, None, False),
+            ('내일 오후 2시', None, True, None, False),
+            ('12월 14일 오후 2시 또는 12월 15일 오후 2시', None, True, None, False),
+        ):
+            with self.subTest(hint=hint):
+                value, fallback = candidate_start({'start_at': stored, 'time_hint': hint},
+                                                  {'call_started_at': recorded, 'call_time_trusted': trusted}, now)
+                self.assertEqual(value.isoformat() if value else None, expected)
+                self.assertIs(fallback, inferred)
 
 
 class ScheduleCandidateTests(ProductCase):
@@ -224,7 +249,7 @@ class ScheduleCandidateTests(ProductCase):
                                    (manual_id,)).fetchone()
         self.assertEqual(tuple(removed.values()), (None, None, None))
 
-    def test_call_schedule_survives_draft_edit_and_evidence_expiry(self):
+    def test_call_schedule_current_edit_survives_evidence_expiry(self):
         event = self.event(end='2030-01-03T15:00:00+09:00')
         recording, _, job, data, report = self.prepare_analysis([event])
         self.assertEqual(self.upload(job, data, report).status_code, 200)
@@ -234,23 +259,26 @@ class ScheduleCandidateTests(ProductCase):
         send = f'/schedules/{candidate["id"]}/send'
         form = {'csrf': csrf, 'revision': 1}
         self.assertEqual(self.http('POST', review, data=form | {'action': 'approve'}).status_code, 303)
-        self.assertEqual(self.http('POST', send, data=form).status_code, 303)
         approved, = self.candidates(recording)
         schedule_id = str(approved['logical_item_id'])
 
-        edit = {'action': 'edit', 'status': 'APPROVED', 'title': '수정한 가상 일정',
-                'start': '2030-01-03T16:00', 'end': '2030-01-03T17:00'}
-        self.assertEqual(self.http('POST', review, data=form | edit).status_code, 303)
-        draft, = self.http('GET', '/api/schedules').json()['schedules']
-        self.assertEqual((draft['id'], draft['title'], draft['sendable']), (schedule_id, event['title'], False))
-        self.assertEqual(draft['calendar_status'], 'SUCCEEDED')
-        self.assertEqual(self.http('POST', send, data=form).status_code, 409)
-
-        self.assertEqual(self.http('POST', review, data=form | {'revision': 2, 'action': 'approve'}).status_code, 303)
+        edit = {'title': '수정한 가상 일정', 'start': '2030-01-03T16:00'}
+        edit_path = f'/schedules/{schedule_id}/edit'
+        self.assertIn(edit_path, self.http('GET', '/schedules?date=2030-01-03').text)
+        edit_page = self.http('GET', edit_path)
+        self.assertEqual(edit_page.status_code, 200)
+        self.assertNotIn('일정 삭제', edit_page.text)
+        self.assertEqual(self.http('POST', edit_path, data=form | edit).status_code, 303)
+        self.assertEqual(self.http('POST', edit_path, data=form | edit).status_code, 409)
+        self.assertEqual(self.candidates(recording), [approved])
+        self.assertEqual(self.http('POST', send, data=form).status_code, 303)
         current, = self.http('GET', '/api/schedules').json()['schedules']
         self.assertEqual((current['id'], current['title'], current['revision']), (schedule_id, edit['title'], 2))
+        self.assertEqual(current['agreement']['title'], event['title'])
         self.assertEqual(current['calendar_event_id'], schedule_id)
         self.assertEqual(current['calendar_revision'], 1)
+        linked = self.http('GET', f'/api/schedules/{schedule_id}/calendar').json()
+        self.assertEqual(linked['status'], 'local_changed')
 
         self.advance(days=90)
         self.service.maintain()
@@ -283,8 +311,8 @@ class ScheduleCandidateTests(ProductCase):
                 self.assertEqual(self.http('POST', path, data=form | changes | {'csrf': csrf}).status_code, 409)
         self.assertEqual(self.http('GET', '/api/schedules').json()['schedules'], [])
 
-    def test_synthetic_upload_review_edit_approve_revise_and_reject(self):
-        recording, artifact, job, data, report = self.prepare_analysis([self.event()])
+    def test_inline_review_reject_reopen_and_approve_atomically(self):
+        recording, artifact, job, data, report = self.prepare_analysis([self.event(start=None)])
         accepted = self.upload(job, data, report)
         self.assertEqual(accepted.status_code, 200)
         self.assertEqual(self.upload(job, data, report).json(), accepted.json())
@@ -298,37 +326,64 @@ class ScheduleCandidateTests(ProductCase):
         self.assertIn(path, detail.text)
         page = self.http('GET', path)
         self.assertEqual(page.status_code, 200)
-        self.assertIn(f'/recordings/{recording}/transcripts/{artifact}#segment-1', page.text)
+        self.assertNotIn(f'/recordings/{recording}/transcripts/{artifact}#segment-1', page.text)
         self.assertIn('가상 거래처 방문 &lt;검토&gt;', page.text)
         self.assertIn('1월 3일 오후 2시', page.text)
         self.assertIn('aria-current="page"', page.text)
-        self.assertNotIn('name="action" value="approve"', page.text)
-        self.assertNotIn('name="start"', page.text)
-        edit_path = f"{path}?edit={candidate['id']}"
-        self.assertIn(f'href="{edit_path}#candidate-{candidate["id"]}"', page.text)
-        edit_page = self.http('GET', edit_path)
-        self.assertIn('name="start" type="datetime-local"', edit_page.text)
-        self.assertIn('name="action" value="edit"', edit_page.text)
+        self.assertIn('value="2030-01-03T14:00"', page.text)
+        self.assertIn('현재 한국 연도(2030년)', page.text)
+        self.assertIn('value="reject" formnovalidate', page.text)
+        self.assertIn('name="action" value="approve"', page.text)
+        self.assertNotIn('value="reopen"', page.text)
+        self.assertEqual(self.candidates(recording), [candidate])
         self.assertEqual(self.http('GET', action).status_code, 405)
         self.assertEqual(self.http('POST', action, data={'action': 'approve'}).status_code, 403)
-        base = {'csrf': csrf, 'revision': 1, 'status': candidate['status']}
-        self.assertEqual(self.http('POST', action, data=base | {'action': 'approve'}).status_code, 409)
-        edit = {'action': 'edit', 'title': '견적 검토 방문',
-                'start': '2030-01-03T14:00', 'end': '2030-01-03T15:00'}
-        invalid = self.http('POST', f"{action}?edit={candidate['id']}", data=base | edit | {'end': edit['start']})
+        base = {'csrf': csrf, 'revision': 1}
+        self.assertEqual(self.http('POST', action, data=base | {'action': 'reopen'}).status_code, 409)
+        rejection = base | {'action': 'reject', 'title': '', 'start': 'invalid'}
+        self.assertEqual(self.http('POST', action, data=rejection).status_code, 303)
+        self.assertEqual(self.http('POST', action, data=rejection).status_code, 303)
+        rejected, = self.candidates(recording)
+        self.assertEqual((rejected['status'], rejected['title'], rejected['start_at']),
+                         ('REJECTED', candidate['title'], None))
+        self.assertIn('value="reopen"', self.http('GET', path).text)
+        reopen = base | {'action': 'reopen'}
+        self.assertEqual(self.http('POST', action, data=reopen | {'revision': 2}).status_code, 409)
+        self.assertEqual(self.http('POST', action, data=reopen).status_code, 303)
+        self.assertEqual(self.http('POST', action, data=reopen).status_code, 409)
+        self.assertEqual(self.http('GET', '/api/schedules').json()['schedules'], [])
+        with self.service.transaction() as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM callops.schedule_approvals WHERE candidate_id=%s',
+                                           (candidate['id'],)).fetchone())
+        reopened, = self.candidates(recording)
+        approval = base | {'revision': 2, 'action': 'approve', 'title': '견적 검토 방문',
+                           'start': '2030-01-03T16:00'}
+        invalid = self.http('POST', action, data=approval | {'start': '2030-02-30T14:00'})
         self.assertEqual(invalid.status_code, 409)
         self.assertIn('role="alert"', invalid.text)
-        self.assertIn('name="action" value="edit"', invalid.text)
-        self.assertEqual(self.http('POST', action, data=base | edit).status_code, 303)
-        saved = self.http('GET', path).text
-        self.assertIn('value="2030-01-03 14:00"', saved)
-        self.assertIn('name="action" value="approve"', saved)
-        self.assertEqual(self.http('POST', action, data=base | {'action': 'approve'}).status_code, 409)
-        base |= {'revision': 2, 'status': 'AWAITING_APPROVAL'}
-        approval = base | {'action': 'approve'}
+        self.assertIn(approval['title'], invalid.text)
+        self.assertIn('2030-02-30T14:00', invalid.text)
+        past = self.http('POST', action, data=approval | {'start': '2029-12-31T14:00'})
+        self.assertEqual(past.status_code, 409)
+        self.assertIn('name="confirm_past"', past.text)
+        with patch('callops.schedule.service.store_approval', side_effect=RuntimeError('synthetic save failure')):
+            with self.assertRaisesRegex(RuntimeError, 'synthetic save failure'):
+                self.http('POST', action, data=approval)
+        self.assertEqual(self.candidates(recording), [reopened])
+        self.assertEqual(self.http('POST', action, data=approval | {'revision': 1}).status_code, 409)
+        barrier = Barrier(2)
+
+        def approve(title):
+            barrier.wait(timeout=5)
+            return self.http('POST', action, data=approval | {'title': title}).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(approve, (approval['title'], '동시에 바꾼 제목')))
+        self.assertCountEqual(codes, [303, 409])
+        if codes[1] == 303:
+            approval['title'] = '동시에 바꾼 제목'
         self.assertEqual(self.http('POST', action, data=approval).status_code, 303)
-        self.assertEqual(self.http('POST', action, data=approval).status_code, 303)
-        self.assertEqual(self.http('POST', action, data=base | edit | {'title': '오래된 화면'}).status_code, 409)
+        self.assertEqual(self.http('POST', action, data=approval | {'title': '오래된 화면'}).status_code, 409)
         approved, = self.candidates(recording)
         self.assertEqual(approved['status'], 'APPROVED')
         self.assertEqual(self.row(recording)['output_decision_version'], 1)
@@ -336,13 +391,11 @@ class ScheduleCandidateTests(ProductCase):
             snapshot, = conn.execute('SELECT * FROM callops.schedule_approvals WHERE candidate_id=%s',
                                      (candidate['id'],)).fetchall()
         self.assertEqual((snapshot['revision'], snapshot['actor']), (2, 'owner'))
-        self.assertEqual(snapshot['snapshot']['start_at'], '2030-01-03T05:00:00+00:00')
-        self.assertEqual(self.http('POST', action, data=base | edit | {'status': 'APPROVED', 'title': '변경 후 방문'}).status_code, 303)
-        rejection = base | {'revision': 3, 'action': 'reject'}
-        self.assertEqual(self.http('POST', action, data=rejection).status_code, 303)
-        self.assertEqual(self.http('POST', action, data=rejection).status_code, 303)
-        rejected, = self.candidates(recording)
-        self.assertEqual((rejected['status'], rejected['logical_item_id']), ('REJECTED', approved['logical_item_id']))
+        self.assertEqual(snapshot['snapshot']['start_at'], '2030-01-03T07:00:00+00:00')
+        self.assertEqual(self.http('POST', action, data=reopen | {'revision': 2}).status_code, 409)
+        stored, = self.http('GET', '/api/schedules').json()['schedules']
+        self.assertEqual((stored['title'], stored['start_at']), (approval['title'], snapshot['snapshot']['start_at']))
+        self.assertNotIn('value="reopen"', self.http('GET', path).text)
         self.service.classify(recording, 'PRIVATE_EXCLUDED')
         self.assertEqual(self.http('GET', path).status_code, 409)
         self.assertEqual(self.candidates(recording), [])
@@ -437,26 +490,14 @@ class ScheduleCandidateTests(ProductCase):
                 self.assertEqual(before['event_id'], event_id if registered else None)
                 self.assertIn('전송 결과 확인 필요', self.http('GET', '/schedules?date=2030-01-03').text)
 
-                edit = {'action': 'edit', 'status': 'APPROVED', 'title': '보정한 가상 방문',
-                        'start': '2030-01-03T14:00', 'end': '2030-01-03T16:00'}
-                self.assertEqual(self.http('POST', review, data=form | edit).status_code, 303)
-                self.assertEqual(self.http('POST', send, data=form).status_code, 409)
-                self.assertEqual(self.http('POST', review, data=form | {'revision': 2, 'action': 'approve'}).status_code, 303)
-                current = form | {'revision': 2}
-                self.assertEqual(self.http('POST', send, data=current).status_code, 303)
-                self.assertEqual(self.http('POST', send, data=current).status_code, 303)
+                self.assertEqual(self.http('GET', f'/schedules/{event_id}/edit').status_code, 404)
+                self.assertEqual(self.http('POST', send, data=form).status_code, 303)
+                self.assertEqual(self.http('POST', send, data=form).status_code, 303)
                 after = self.calendar_state(event_id)
                 self.assertEqual((after['event_id'], after['status'], after['revision']),
-                                 (event_id, 'SUCCEEDED', 1 if registered else 2))
+                                 (event_id, 'SUCCEEDED', 1))
                 self.assertEqual(after['event_sha256'], after['payload_sha256'])
-                if registered:
-                    self.assertEqual(after['event_sha256'], before['event_sha256'])
-                    self.assertIn('등록 이후 승인 내용이 변경됐습니다.',
-                                  self.http('GET', '/schedules?date=2030-01-03').text)
-                else:
-                    payload = {'title': '보정한 가상 방문', 'start_at': '2030-01-03T05:00:00+00:00'}
-                    self.assertEqual(after['event_sha256'], digest(json.dumps(payload, ensure_ascii=False,
-                                                                             sort_keys=True).encode('utf-8')))
+                self.assertEqual(after['event_sha256'], before['payload_sha256'])
 
     def test_mock_creation_rechecks_privacy_and_rejects_past_schedule(self):
         from callops.schedule.calendar import commit_mock_event

@@ -7,7 +7,8 @@ from ..common import Conflict, digest, identifier
 from .service import schedule_fields
 
 
-SENDABLE_APPROVALS = '''SELECT c.logical_item_id, c.revision, c.start_at, c.expires_at, s.revision AS schedule_revision,
+SENDABLE_APPROVALS = '''SELECT c.logical_item_id, c.revision, c.start_at, c.expires_at,
+        CASE WHEN s.title=c.title AND s.start_at=c.start_at THEN s.revision END AS schedule_revision,
         f.id AS transcript_id, r.duration_seconds, a.snapshot, a.snapshot_sha256, d.status AS delivery_status
     FROM callops.schedule_candidates c
     JOIN callops.schedule_approvals a ON a.candidate_id=c.id AND a.revision=c.revision

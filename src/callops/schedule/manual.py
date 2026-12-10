@@ -8,12 +8,17 @@ from .service import schedule_fields
 
 
 MANUAL_FIELDS = 'id, title, start_at, revision, source'
+UNLINKED_CALL = """source='call' AND EXISTS (
+    SELECT 1 FROM callops.recordings r WHERE r.id=recording_id
+    AND r.classification_status='BUSINESS_APPROVED' AND r.deletion_state='NONE'
+) AND NOT EXISTS (SELECT 1 FROM callops.calendar_deliveries d WHERE d.logical_item_id=schedules.id)"""
 
 
-def get_manual_schedule(service, schedule_id):
+def get_manual_schedule(service, schedule_id, *, unlinked_call=False):
+    scope = UNLINKED_CALL if unlinked_call else "source='manual'"
     with service.transaction() as conn:
         return conn.execute(f'''SELECT {MANUAL_FIELDS} FROM callops.schedules
-            WHERE id=%s AND source='manual' AND deleted_at IS NULL''', (schedule_id,)).fetchone()
+            WHERE id=%s AND {scope} AND deleted_at IS NULL''', (schedule_id,)).fetchone()
 
 
 def create_manual_schedule(service, form):
@@ -32,14 +37,17 @@ def create_manual_schedule(service, form):
         raise Conflict('MANUAL_SCHEDULE_REQUEST_CONFLICT')
 
 
-def change_manual_schedule(service, schedule_id, form):
+def change_manual_schedule(service, schedule_id, form, *, unlinked_call=False):
     action, revision = form.get('action'), form.get('revision', '')
     if action not in ('edit', 'delete') or not re.fullmatch(r'[1-9][0-9]{0,9}', revision):
         raise Conflict('INVALID_SCHEDULE_ACTION')
+    if unlinked_call and action != 'edit':
+        raise Conflict('INVALID_SCHEDULE_ACTION')
+    scope = UNLINKED_CALL if unlinked_call else "source='manual'"
     revision = int(revision)
     fields = schedule_fields(form) if action == 'edit' else None
     with service.transaction() as conn:
-        current = conn.execute("SELECT revision, deleted_at FROM callops.schedules WHERE id=%s AND source='manual' FOR UPDATE",
+        current = conn.execute(f"SELECT revision, deleted_at FROM callops.schedules WHERE id=%s AND {scope} FOR UPDATE",
                                (schedule_id,)).fetchone()
         if current is None:
             raise Conflict('MANUAL_SCHEDULE_NOT_FOUND')

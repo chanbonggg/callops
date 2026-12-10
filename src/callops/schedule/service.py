@@ -13,6 +13,14 @@ from ..common import Conflict, digest
 
 LOCAL_TIME = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?'
 OFFSET = r'(?:Z|[+-][0-9]{2}:[0-9]{2})'
+SPOKEN_HOURS = dict(zip('한 두 세 네 다섯 여섯 일곱 여덟 아홉 열 열한 열두'.split(), range(1, 13)))
+DATE_HINT = re.compile(
+    r'(?:(?P<year>[0-9]{4})\s*년\s*)?(?P<month>[0-9]{1,2})\s*월\s*(?P<day>[0-9]{1,2})\s*일'
+    r'\s*(?:(?P<weekday>[월화수목금토일])요일\s*)?(?:(?P<period>오전|오후)\s*)?'
+    r'(?:(?P<iso_hour>[0-9]{1,2}):(?P<iso_minute>[0-9]{2})|'
+    rf"(?P<hour>[0-9]{{1,2}}|{'|'.join(SPOKEN_HOURS)})\s*시"
+    r'\s*(?:(?P<minute>[0-9]{1,2})\s*분|(?P<half>반))?)'
+)
 
 
 def checked_text(value, maximum, *, required=False):
@@ -63,6 +71,36 @@ def schedule_fields(form, *, local=True, required=True):
 
 def review_status(start, confirmed):
     return 'AWAITING_APPROVAL' if start is not None and confirmed else 'NEEDS_CONFIRMATION'
+
+
+def candidate_start(candidate, recording, now):
+    if candidate['start_at'] is not None:
+        return candidate['start_at'], False
+    hint = candidate['time_hint']
+    try:
+        if re.fullmatch(LOCAL_TIME, hint):
+            return event_time(hint, local=True), False
+        match = DATE_HINT.fullmatch(hint)
+        if match is None:
+            return None, False
+        call_time = recording['call_started_at'] if recording['call_time_trusted'] else None
+        assumed_year = not (match['year'] or call_time)
+        year = int(match['year']) if match['year'] else (call_time or now).astimezone(CALL_TIMEZONE).year
+        hour_text = match['iso_hour'] or match['hour']
+        hour = SPOKEN_HOURS[hour_text] if hour_text in SPOKEN_HOURS else int(hour_text)
+        minute = 30 if match['half'] else int(match['iso_minute'] or match['minute'] or 0)
+        if match['period']:
+            if not 1 <= hour <= 12:
+                return None, False
+            hour = hour % 12 + (12 if match['period'] == '오후' else 0)
+        elif match['iso_hour'] is None and 1 <= hour <= 12:
+            return None, False
+        local = datetime(year, int(match['month']), int(match['day']), hour, minute)
+        if match['weekday'] and match['weekday'] != '월화수목금토일'[local.weekday()]:
+            return None, False
+        return event_time(local.isoformat(), local=True), assumed_year
+    except (ValueError, OverflowError):
+        return None, False
 
 
 def validated_events(events, transcript):
@@ -132,6 +170,7 @@ def list_schedules(service):
         now = service.clock()
         return conn.execute('''SELECT s.id,s.source,s.title,s.start_at,s.revision,s.recording_id,r.counterparty,
                 s.approved_revision,d.status AS delivery_status,d.revision AS delivery_revision,
+                c.start_at AS agreement_start_at,
                 d.candidate_id AS delivery_candidate_id,f.id AS transcript_id,
                 CASE WHEN f.id IS NOT NULL THEN a.candidate_id END AS candidate_id,
                 CASE WHEN f.id IS NOT NULL THEN a.snapshot END AS agreement,
@@ -182,10 +221,9 @@ def store_approval(conn, candidate, actor, now):
 def change_candidate(service, recording_id, candidate_id, actor, form):
     action = form.get('action')
     revision = form.get('revision', '')
-    if action not in ('edit', 'approve', 'reject') or not re.fullmatch(r'[1-9][0-9]{0,9}', revision):
+    if action not in ('edit', 'approve', 'reject', 'reopen') or not re.fullmatch(r'[1-9][0-9]{0,9}', revision):
         raise Conflict('INVALID_SCHEDULE_ACTION')
-    if action == 'edit':
-        title, start = schedule_fields(form, required=False)
+    submitted_fields = action == 'approve' and ('title' in form or 'start' in form or 'end' in form)
     with service.transaction() as conn:
         recording = service.recording(conn, recording_id)
         require_reviewable(recording)
@@ -200,6 +238,9 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
         if action == 'edit':
             if status != form.get('status'):
                 raise Conflict('STALE_SCHEDULE_CANDIDATE')
+            if status == 'REJECTED':
+                raise Conflict('SCHEDULE_ALREADY_DECIDED')
+            title, start = schedule_fields(form, required=False)
             if ((title, start) != (candidate['title'], candidate['start_at'])
                     or (status == 'NEEDS_CONFIRMATION' and start is not None)):
                 conn.execute('''UPDATE callops.schedule_candidates SET title=%s,start_at=%s,end_at=NULL,status=%s,
@@ -207,19 +248,41 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
                     (title, start, review_status(start, True), candidate_id))
             return
 
+        if action == 'reopen':
+            if status != 'REJECTED':
+                raise Conflict('SCHEDULE_ALREADY_DECIDED')
+            conn.execute('''UPDATE callops.schedule_candidates SET status='NEEDS_CONFIRMATION',
+                revision=revision+1,decided_at=NULL,decided_by=NULL WHERE id=%s''', (candidate_id,))
+            return
+
         target = 'APPROVED' if action == 'approve' else 'REJECTED'
+        if submitted_fields:
+            title, start = schedule_fields(form)
         if status == target:
+            if submitted_fields and (title, start) != (candidate['title'], candidate['start_at']):
+                raise Conflict('STALE_SCHEDULE_CANDIDATE')
             return
         if status in ('APPROVED', 'REJECTED'):
             raise Conflict('SCHEDULE_ALREADY_DECIDED')
         logical_id = candidate['logical_item_id']
         if target == 'APPROVED':
-            if status != 'AWAITING_APPROVAL':
+            if not submitted_fields and status != 'AWAITING_APPROVAL':
                 raise Conflict('SCHEDULE_TIMES_REQUIRED')
-            if candidate['start_at'] <= now and form.get('confirm_past') != 'yes':
+            if not submitted_fields:
+                title, start = candidate['title'], candidate['start_at']
+            if start <= now and form.get('confirm_past') != 'yes':
                 raise Conflict('PAST_SCHEDULE_CONFIRMATION')
             artifact = conn.execute('SELECT * FROM callops.artifacts WHERE id=%s', (candidate['transcript_id'],)).fetchone()
             service.read_transcript_artifact(artifact, recording['duration_seconds'])
+            now = service.clock()
+            if min(artifact['expires_at'], candidate['expires_at']) <= now:
+                raise Conflict('SCHEDULE_UNAVAILABLE')
+            if start <= now and form.get('confirm_past') != 'yes':
+                raise Conflict('PAST_SCHEDULE_CONFIRMATION')
+            if submitted_fields and (title, start) != (candidate['title'], candidate['start_at']):
+                conn.execute('''UPDATE callops.schedule_candidates SET title=%s,start_at=%s,end_at=NULL
+                    WHERE id=%s''', (title, start, candidate_id))
+                candidate.update(title=title, start_at=start)
             logical_id = store_approval(conn, candidate, actor, now)
         conn.execute('''UPDATE callops.schedule_candidates SET status=%s,logical_item_id=%s,decided_by=%s,decided_at=%s
             WHERE id=%s''', (target, logical_id, actor, now, candidate_id))

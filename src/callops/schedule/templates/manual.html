@@ -30,7 +30,7 @@
         <button class="primary">{{ '등록' if mode == 'create' else '저장' }}</button>
       </div>
     </form>
-    {% if mode == 'edit' %}
+    {% if mode == 'edit' and not call_schedule %}
       <a class="button danger standalone" href="/schedules/manual/{{ schedule_id }}/delete">일정 삭제</a>
     {% endif %}
   {% elif mode == 'delete' %}

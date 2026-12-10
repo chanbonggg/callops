@@ -71,7 +71,10 @@ class RealResultTests(RealResultCase):
                 self.assertIn('화자 미확인', page.text)
                 self.assertIn(f'src="{source}/audio/1"', page.text)
                 self.assertIn(f'src="{source}/audio/2"', page.text)
-                self.assertIn(f'href="{source}#segment-3"', page.text)
+                if path == source:
+                    self.assertIn(f'href="{source}#segment-3"', page.text)
+                else:
+                    self.assertNotIn('근거 링크', page.text)
 
     def test_real_silence_is_readable_and_does_not_queue_analysis(self):
         recording = self.ingest()
@@ -143,13 +146,16 @@ class RealResultTests(RealResultCase):
         detail = self.http('GET', '/recordings/' + recording).text
         self.assertIn('AI 요약', detail)
         self.assertIn('일시 확인', detail)
-        self.assertIn(source + '#segment-1', detail)
+        self.assertNotIn(source + '#segment-1', detail)
         self.assertIn('화자 A', detail)
         for page, title in (('/schedule', '가상 일정'), ('/task-candidates', '가상 자료 보내기')):
             candidate = self.http('GET', '/recordings/' + recording + page)
             self.assertEqual(candidate.status_code, 200)
             self.assertIn(title, candidate.text)
-            self.assertIn(source + '#segment-1', candidate.text)
+            if page == '/schedule':
+                self.assertNotIn(source + '#segment-1', candidate.text)
+            else:
+                self.assertIn(source + '#segment-1', candidate.text)
             self.assertNotIn('합성 전사', candidate.text)
         matches = self.http('POST', '/search', data={'q': '가상 일정', 'csrf': csrf})
         self.assertEqual(matches.status_code, 200)

@@ -255,7 +255,6 @@ html { scroll-padding-bottom: 76px; }
 .review-heading .hint { margin-top: 3px; }
 .review-card { grid-template-columns: minmax(0, 1fr); gap: 9px; scroll-margin-top: 12px; }
 .review-card input:disabled { color: var(--muted); opacity: 1; font-size: 14px; }
-.review-edit { margin-inline-start: auto; font-size: 13px; font-weight: 700; }
 .past-confirmation { display: flex; align-items: flex-start; gap: 8px; }
 .review-card .past-confirmation input { width: auto; min-height: 0; margin: 4px 0 0; }
 
@@ -337,7 +336,12 @@ call-transcript { display: grid; gap: 12px; min-width: 0; }
   background: #f1f4f0;
   scroll-margin-top: 12px;
 }
-.call-segment.speaker-b { justify-self: end; border-radius: 13px 4px 13px 13px; background: var(--soft); }
+call-transcript:not([data-self-speaker="A"]) .speaker-b,
+call-transcript[data-self-speaker="A"] .speaker-a {
+  justify-self: end;
+  border-radius: 13px 4px 13px 13px;
+  background: var(--soft);
+}
 .call-segment.speaker-unknown { justify-self: center; border-radius: 13px; background: var(--canvas); }
 .call-segment h3 { margin: 0; color: var(--brand); font-size: 13px; }
 .segment-meta { display: flex; align-items: center; flex-wrap: wrap; column-gap: 10px; color: var(--muted); font-size: 12px; }

@@ -119,12 +119,6 @@
     <p class="hint">이전에 완료된 분석의 요약입니다.</p>
     {% endif %}
     <p>{{ row.summary.text }}</p>
-    <div class="call-links">
-      {% for segment_id in row.summary.segment_ids %}
-      {% set segment = result.segments[segment_id - 1] %}
-      <a class="button secondary" href="{{ source }}#segment-{{ segment_id }}">근거 보기 · {{ timecode(segment.start) }}–{{ timecode(segment.end) }}</a>
-      {% endfor %}
-    </div>
   </section>
   {% else %}
   <section class="card">
@@ -145,11 +139,7 @@
 <section class="card">
   <h2>확인할 내용</h2>
   {% for item in (row.analysis.needs_review + row.analysis.contract_mentions) %}
-  <p>{{ item.reason or item.text }}
-    {% for segment_id in item.segment_ids %}
-    <a href="{{ source }}#segment-{{ segment_id }}">근거 {{ segment_id }}</a>
-    {% endfor %}
-  </p>
+  <p>{{ item.reason or item.text }}</p>
   {% endfor %}
 </section>
 {% endif %}
@@ -184,8 +174,8 @@
     </div>
     {% endif %}
     <div class="call-links" role="group" aria-label="내 목소리 선택">
-      <button class="secondary" type="button" data-speaker-choice="A" aria-pressed="false">A가 나</button>
-      <button class="secondary" type="button" data-speaker-choice="B" aria-pressed="false">B가 나</button>
+      <button class="secondary" type="button" data-speaker-choice="A" aria-pressed="false">A가 본인</button>
+      <button class="secondary" type="button" data-speaker-choice="B" aria-pressed="false">B가 본인</button>
       <button class="secondary" type="button" data-speaker-choice="" aria-pressed="true">나중에</button>
     </div>
   </div>
@@ -205,7 +195,7 @@
         {% if audio_available and segment.start < segment.end %}
         <a href="{{ source }}/audio/{{ segment.segment_id }}">구간 원음 재생</a>
         {% endif %}
-        <a href="{{ source }}#segment-{{ segment.segment_id }}">근거 링크</a>
+        {% if pinned %}<a href="{{ source }}#segment-{{ segment.segment_id }}">근거 링크</a>{% endif %}
       </div>
     </article>
     {% else %}{% if result.synthetic %}<p class="hint">전사 구간이 없는 합성 결과입니다.</p>{% endif %}{% endfor %}

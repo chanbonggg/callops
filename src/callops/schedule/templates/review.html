@@ -3,7 +3,6 @@
 {% set main_class = 'schedule-review' %}
 {% set recording_url = '/recordings/' ~ recording.id %}
 {% set review_url = recording_url ~ '/schedule' %}
-{% set edit_id = request.query_params.get('edit') %}
 {% set labels = {'NEEDS_CONFIRMATION': '확인 필요', 'APPROVED': '승인됨', 'REJECTED': '거절됨'} %}
 {% block title %}일정 후보 검토{% endblock %}
 {% block content %}
@@ -15,58 +14,47 @@
   {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
   {% for candidate in candidates %}
     {% set anchor = 'candidate-' ~ candidate.id %}
-    {% set editing = edit_id == candidate.id|string %}
+    {% set pending = candidate.status in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION') %}
     {% set target = review_url ~ '/' ~ candidate.id %}
-    <form id="{{ anchor }}" class="card review-card" method="post"
-          action="{{ target }}{% if editing %}?edit={{ candidate.id }}{% endif %}">
+    <form id="{{ anchor }}" class="card review-card" method="post" action="{{ target }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="revision" value="{{ candidate.revision }}">
-      <input type="hidden" name="status" value="{{ candidate.status }}">
       <div class="schedule-heading">
         <label for="{{ anchor }}-title">제목</label>
         {% if candidate.status in labels %}<span class="count">{{ labels[candidate.status] }}</span>{% endif %}
-        {% if not editing %}
-          <a class="review-edit" href="{{ review_url }}?edit={{ candidate.id }}#{{ anchor }}"
-             aria-label="{{ candidate.title }} 수정">수정</a>
-        {% endif %}
       </div>
-      <input id="{{ anchor }}-title" value="{{ candidate.title }}"
-             {% if editing %}name="title" maxlength="160" required{% else %}disabled{% endif %}>
-      {% set local = candidate.start_at.astimezone(call_timezone) if candidate.start_at else none %}
+      <input id="{{ anchor }}-title" value="{{ candidate.form_title }}"
+             {% if pending %}name="title" maxlength="160" required{% else %}disabled{% endif %}>
       <label for="{{ anchor }}-start">약속 날짜·시각 · 한국 시간</label>
-      {% if editing %}
-        <input id="{{ anchor }}-start" name="start" type="datetime-local" step="1"
-               value="{{ local.isoformat(timespec='seconds')[:19] if local else '' }}">
+      {% if pending %}
+        <input id="{{ anchor }}-start" name="start" type="datetime-local" step="1" required
+               value="{{ candidate.form_start }}">
+        {% if candidate.has_draft and candidate.form_start %}
+          <p class="hint">입력한 약속 시각 · {{ candidate.form_start }}</p>
+        {% endif %}
+        {% if candidate.assumed_year %}
+          <p class="hint">현재 한국 연도({{ candidate.form_start[:4] }}년)로 채웠습니다. 약속 연도를 확인하세요.</p>
+        {% endif %}
       {% else %}
         <input id="{{ anchor }}-start" disabled
-               value="{{ local.strftime('%Y-%m-%d %H:%M:%S' if local.second else '%Y-%m-%d %H:%M') if local else '미확인' }}">
+               value="{{ candidate.form_start|replace('T', ' ') if candidate.form_start else '미확인' }}">
       {% endif %}
-      {% if candidate.time_hint and (editing or candidate.status == 'NEEDS_CONFIRMATION') %}
+      {% if pending and candidate.time_hint %}
         <p class="hint">분석 시각 표현 · {{ candidate.time_hint }}</p>
       {% endif %}
-      {% if candidate.status == 'NEEDS_CONFIRMATION' and not candidate.start_at and not recording.call_time_trusted %}
+      {% if pending and not candidate.form_start and not recording.call_time_trusted %}
         <a href="{{ recording_url }}#call-time">실제 통화 시각 확인</a>
       {% endif %}
-      {% for segment in candidate.segment_ids %}
-        <a class="button secondary" href="{{ recording_url }}/transcripts/{{ candidate.transcript_id }}#segment-{{ segment }}">전사 근거 보기{% if candidate.segment_ids|length > 1 %} · 구간 {{ segment }}{% endif %}</a>
-      {% endfor %}
-      {% if editing %}
-        <div class="actions">
-          <a class="button secondary" href="{{ review_url }}#{{ anchor }}">취소</a>
-          <button class="primary" name="action" value="edit">수정 저장</button>
-        </div>
-      {% elif candidate.status in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION') %}
-        {% if candidate.status == 'NEEDS_CONFIRMATION' %}
-          <p class="hint">전사 근거를 확인한 뒤 합의한 약속 시각을 저장하세요.</p>
-        {% elif candidate.start_at <= now %}
+      {% if pending %}
+        {% if candidate.past %}
           <label class="past-confirmation"><input type="checkbox" name="confirm_past" value="yes">이미 시작 시각이 지났습니다. 확인했습니다.</label>
         {% endif %}
         <div class="actions">
-          <button class="secondary" name="action" value="reject">거절</button>
-          {% if candidate.status == 'AWAITING_APPROVAL' %}
-            <button class="primary" name="action" value="approve">승인</button>
-          {% endif %}
+          <button class="secondary" name="action" value="reject" formnovalidate>거절</button>
+          <button class="primary" name="action" value="approve">승인</button>
         </div>
+      {% elif candidate.status == 'REJECTED' %}
+        <button class="secondary standalone" name="action" value="reopen">다시 검토</button>
       {% endif %}
     </form>
   {% else %}

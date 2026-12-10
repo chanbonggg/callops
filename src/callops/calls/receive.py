@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from ..common import Conflict
-from .service import counterparty_name
+from .service import counterparty_name, parse_call_time
 
 
 AUDIO_EXTENSIONS = {'.wav', '.m4a', '.mp3', '.amr'}
@@ -18,24 +18,29 @@ COUNTERPARTY_SUFFIX = '.counterparty'
 REJECTED_TRANSFER = {'INVALID_AUDIO', 'UNSUPPORTED_AUDIO_FORMAT', 'TRANSFER_INCOMPLETE'}
 
 
-def galaxy_counterparty(stem):
+def galaxy_metadata(stem):
     if not stem.startswith('통화 '):
-        return None
+        return None, None
     match = GALAXY_STEM.fullmatch(stem.removeprefix('통화 ').removeprefix('녹음 '))
     if match is None:
-        return None
+        return None, None
     value, stamp = match.groups()
     value = value.strip()
     try:
-        datetime.strptime(stamp, '%y%m%d_%H%M%S')
+        local = datetime.strptime(stamp, '%y%m%d_%H%M%S')
+        if local.strftime('%y%m%d_%H%M%S') != stamp:
+            return None, None
+    except ValueError:
+        return None, None
+    try:
         if (not value.isprintable() or any(char in value for char in '/\\:')
                 or value in {'발신번호 표시제한', '발신번호표시제한'}):
-            return None
+            return None, local
         if PHONE_NUMBER.fullmatch(value) or any(char.isalpha() for char in value):
-            return counterparty_name(value)
-    except (ValueError, Conflict):
-        return None
-    return None
+            return counterparty_name(value), local
+    except Conflict:
+        pass
+    return None, local
 
 
 def receive_completed(service):
@@ -62,11 +67,13 @@ def receive_completed(service):
                 if (not path.name.startswith('.') and extension in AUDIO_EXTENSIONS
                         and info.st_ctime <= ready_before):
                     name = f'sftp-{uuid4().hex}{extension}'
-                    counterparty = galaxy_counterparty(path.stem)
-                    if counterparty:
-                        # Keep the derived value available if ingest has to resume after the rename.
+                    counterparty, local = galaxy_metadata(path.stem)
+                    if counterparty or local:
+                        # Retain derived values if ingestion must resume after the rename.
                         with (inbox / (name + COUNTERPARTY_SUFFIX)).open('x', encoding='utf-8') as metadata:
-                            metadata.write(counterparty)
+                            metadata.write(counterparty or '')
+                            if local:
+                                metadata.write('\n' + local.isoformat(timespec='seconds'))
                     path.rename(inbox / name)
             except FileNotFoundError:
                 # The SFTP client may have just published or discarded a temp name.
@@ -90,13 +97,14 @@ def receive_completed(service):
         metadata = service.safe_path('sync-inbox', name + COUNTERPARTY_SUFFIX)
         try:
             try:
-                counterparty = counterparty_name(metadata.read_text(encoding='utf-8'))
+                party, _, timestamp = metadata.read_text(encoding='utf-8').partition('\n')
+                counterparty, started = counterparty_name(party), parse_call_time(timestamp)
             except (FileNotFoundError, UnicodeError, Conflict):
-                counterparty = None
+                counterparty, started = None, None
             with path.open('rb') as audio:
                 size = path.stat().st_size
                 checksum = hashlib.file_digest(audio, 'sha256').hexdigest() if 0 < size <= service.MAX_AUDIO else '0' * 64
-            service.ingest(name, checksum, counterparty=counterparty)
+            service.ingest(name, checksum, counterparty=counterparty, galaxy_started_at=started)
         except FileNotFoundError:
             continue
         except Conflict as error:
