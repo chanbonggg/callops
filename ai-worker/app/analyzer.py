@@ -15,14 +15,14 @@ from pydantic import ValidationError
 
 from app.analysis_time import (
     DATE_PHRASES, call_clock, date_choices, earlier_deadline_anchor, event_times, literal_calendar_date,
-    revised_event, task_deadline,
+    revised_event, task_deadline, unambiguous_date_deadline,
 )
-from app.schemas import CallAnalysis, Event, Extraction, ReviewItem, Summary, Task, Transcript
+from app.schemas import CallAnalysis, Event, ExtractedTask, Extraction, ReviewItem, Summary, Task, Transcript
 
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v11"
+PROMPT_VERSION = "analysis-v12"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 ANALYSIS_TIMEOUT = 30 * 60
@@ -35,6 +35,12 @@ ORDINAL = re.compile(r"(?:첫|두|세|네|[0-9]+)\s*번째")
 DELIVERABLE = re.compile(r"자료|문서|초안|파일|링크|화면|캡[처쳐]")
 DELIVERY_ACTION = re.compile(r"작성|제작|촬영|완성|제출|전달|공유|보내기")
 APPOINTMENT = re.compile(r"회의|미팅|상담|면담|리허설|방문|행사|워크숍|세미나|시연|점검")
+DELIVERY_TITLE = re.compile(r"(?:발송|송부|제출|전달|공유|보내기)$")
+UNTIMED_DELIVERY = re.compile(
+    r"^(?:네[,.\s]+)?(?P<item>[^.!?]{1,60}?)[은는을를]\s+제가\s+보내겠습니다[.!?]\s*"
+    r"(?:며칠까지|(?:발송\s*)?기한[은을])[^.!?]*정하지\s*않"
+)
+DELIVERY_WITHDRAWAL = re.compile(r"취소|철회|보내지\s*않|보낼\s*필요\s*없|(?:발송|전달|제출)하지\s*않")
 ADJUSTED_DEADLINE = re.compile(r"당겨|늦춰|미뤄")
 HANDOFF = re.compile(r" 및 (?:제출|전달|공유|보내기)$")
 EVENT_VALUE_FIELDS = ("date_text", "time_text")
@@ -625,8 +631,11 @@ def normalize(extraction, transcript):
     summary = extraction.summary
     unique_events = merge_duplicates(extraction.events)
     for event in unique_events:
-        if (event.status != "cancelled" and DELIVERABLE.search(event.title)
-                and DELIVERY_ACTION.search(event.title) and not APPOINTMENT.search(event.title)):
+        if event.status != "cancelled" and (
+            DELIVERY_TITLE.search(event.title)
+            or (DELIVERABLE.search(event.title) and DELIVERY_ACTION.search(event.title)
+                and not APPOINTMENT.search(event.title))
+        ):
             reviews.append(ReviewItem(reason="산출물 작업 또는 전달 기한의 분류 확인", segment_ids=event.segment_ids))
             continue
         evidence = evidence_texts(event, segments)
@@ -642,6 +651,12 @@ def normalize(extraction, transcript):
             reviews.append(ReviewItem(reason="일정의 합의 여부 또는 약속 시각 확인", segment_ids=event.segment_ids))
         events.append(Event(**event.model_dump(), start_at=start_at, end_at=end_at))
     for task in reconcile_task_handoffs(extraction.tasks, segments):
+        for event in events:
+            prefix = event.title + " 일정 및 "
+            if (event.status == "confirmed" and task.title.startswith(prefix)
+                    and DELIVERY_TITLE.search(task.title)):
+                task = task.model_copy(update={"title": task.title.removeprefix(prefix)})
+                break
         if any(
             event.status == "confirmed" and event.start_at is not None and event.time_text
             and task.deadline_text and task.deadline_text.endswith(event.time_text)
@@ -656,12 +671,35 @@ def normalize(extraction, transcript):
             continue
         owner_id = task.assignee_segment_id
         assignee = segments[owner_id].speaker if owner_id is not None else None
-        due_at = task_deadline(task.deadline_text, zone, local_date, evidence_texts(task, segments))
+        evidence = evidence_texts(task, segments)
+        deadline = task.deadline_text
+        if deadline is None and task.status == "confirmed" and owner_id is not None:
+            deadline = unambiguous_date_deadline(segments[owner_id].text, zone, local_date, evidence)
+        due_at = task_deadline(deadline, zone, local_date, evidence)
         if task.status != "cancelled" and (
             task.status != "confirmed" or assignee is None or (task.deadline_text and due_at is None)
         ):
             reviews.append(ReviewItem(reason="할 일의 합의 여부, 담당자 또는 기한 확인", segment_ids=task.segment_ids))
-        tasks.append(Task(**task.model_dump(), assignee=assignee, due_at=due_at))
+        tasks.append(Task(**task.model_copy(update={"deadline_text": deadline}).model_dump(),
+                          assignee=assignee, due_at=due_at))
+    # Preserve a directly accepted delivery even when the model only kept a review note.
+    for acceptance in transcript.segments:
+        if len(tasks) >= 10:
+            break
+        match = UNTIMED_DELIVERY.match(acceptance.text)
+        request = segments.get(acceptance.segment_id - 1)
+        if (not match or request is None or match["item"] not in request.text
+                or not re.search(r"보내\s*주|보내실", request.text)):
+            continue
+        if any(acceptance.segment_id in task.segment_ids or match["item"] in task.title for task in tasks):
+            continue
+        if any(DELIVERY_WITHDRAWAL.search(segment.text) or match["item"] in segment.text
+               for segment in transcript.segments if segment.segment_id > acceptance.segment_id):
+            continue
+        task = ExtractedTask(title=match["item"] + " 전달", status="confirmed", deadline_text=None,
+                             assignee_segment_id=acceptance.segment_id,
+                             segment_ids=[request.segment_id, acceptance.segment_id])
+        tasks.append(Task(**task.model_dump(), assignee=acceptance.speaker, due_at=None))
     return CallAnalysis(summary=summary, events=events, tasks=tasks,
                         contract_mentions=merge_duplicates(extraction.contract_mentions),
                         needs_review=merge_duplicates(reviews))

@@ -223,6 +223,24 @@ def task_deadline(raw, zone, local_date, evidence):
     return local_datetime(resolve_date(match[1], local_date, evidence), clock, zone)
 
 
+def unambiguous_date_deadline(acceptance, zone, local_date, evidence):
+    # Recover only a date the assignee explicitly repeated as a deadline.
+    if not re.search(r"(?:제가|내가)\s[^.!?]*(?:보내|전달하|제출하|공유하|발송하|드리|확인하|마치)겠습니다",
+                     acceptance):
+        return None
+    matches = {
+        match[0]
+        for text in evidence
+        for match in DATE_PHRASES.finditer(text)
+        if task_deadline(match[0], zone, local_date, evidence) is not None
+    }
+    if len(matches) != 1:
+        return None
+    day, = matches
+    literal = re.search(re.escape(day) + r"\s*까지", acceptance)
+    return literal[0] if literal else None
+
+
 def earlier_deadline_anchor(raw, offer, correction, earlier, local_date):
     """Find the dated mention of an explicitly shifted one-hour deadline."""
     if not raw or not re.search(r"한\s*시간(?:만)?\s*당겨", correction):

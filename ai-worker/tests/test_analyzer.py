@@ -84,6 +84,63 @@ class AnalyzerTests(unittest.TestCase):
         actual, = result.tasks
         self.assertEqual((actual.assignee, actual.segment_ids), ("B", [1, 2]))
 
+    def test_confirmed_delivery_recovers_unambiguous_date_without_clock(self):
+        self.chat.return_value = response([1, 2], tasks=[{
+            "title": "도면 전달", "status": "confirmed", "deadline_text": None,
+            "assignee_segment_id": 2, "segment_ids": [1, 2],
+        }])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", "9월 26일까지 도면을 보내 주세요."),
+            ("B", "네, 제가 9월 26일까지 보내겠습니다."),
+        )).result
+        task, = analysis_payload(result, model="test", prompt="test", elapsed=0)["tasks"]
+        self.assertEqual(task["due_at"], "2026-09-26")
+
+    def test_delivery_without_an_appointment_is_removed_from_events(self):
+        self.chat.return_value = response([1, 2], events=[
+            dict(event([1, 2], date=None, time=None, status="proposed"), title="설치 사진 전달"),
+        ], tasks=[{
+            "title": "설치 사진 이메일 전달", "status": "confirmed", "deadline_text": None,
+            "assignee_segment_id": 2, "segment_ids": [1, 2],
+        }])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", "설치 사진도 보내 주실래요?"),
+            ("B", "네, 설치 사진은 제가 이메일로 보내겠습니다. 시각은 정하지 않겠습니다."),
+        )).result
+        self.assertEqual(result.events, [])
+        self.assertEqual(len(result.tasks), 1)
+        self.assertIsNone(result.tasks[0].due_at)
+
+    def test_explicit_delivery_accepted_without_deadline_survives_omission(self):
+        turns = (
+            ("A", "검사표도 보내 주실래요?"),
+            ("B", "네. 검사표는 제가 보내겠습니다. 며칠까지 보낼지는 아직 정하지 않겠습니다."),
+        )
+        cases = [(turns, True), ((*turns, ("A", "검사표 발송은 취소합니다.")), False)]
+        for utterances, pending in cases:
+            with self.subTest(pending=pending):
+                self.chat.return_value = response(list(range(1, len(utterances) + 1)))
+                result = analyzer.analyze_transcript(transcript(*utterances)).result
+                if pending:
+                    task, = result.tasks
+                    self.assertEqual((task.title, task.status, task.due_at, task.segment_ids),
+                                     ("검사표 전달", "confirmed", None, [1, 2]))
+                else:
+                    self.assertEqual(result.tasks, [])
+
+    def test_combined_delivery_title_keeps_only_the_delivery(self):
+        self.chat.return_value = response([1, 2], events=[
+            dict(event([1], date="9월 26일", time="오전 10시"), title="재고 확인"),
+        ], tasks=[{
+            "title": "재고 확인 일정 및 목록 전달", "status": "confirmed", "deadline_text": None,
+            "assignee_segment_id": 2, "segment_ids": [2],
+        }])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", "9월 26일 오전 10시에 재고를 확인하죠."),
+            ("B", "네. 목록도 제가 전달하겠습니다."),
+        )).result
+        self.assertEqual(result.tasks[0].title, "목록 전달")
+
     def test_literal_date_with_repeated_clock_range_keeps_both_times(self):
         clock = "오후 세 시부터 세 시 반까지"
         date = "2026년 9월 22일 화요일"
@@ -597,8 +654,8 @@ class AnalyzerTests(unittest.TestCase):
 
     def test_shortened_merge_keeps_a_delivery_and_routes_uncovered_proposal_to_review(self):
         turns = transcript(
-            ("A", T01[1] + " 첫 안건을 검토합니다." * 45),
-            ("B", "제가 내일 오후 2시까지 사진을 보내겠습니다." + " 다음 안건을 검토합니다." * 45),
+            ("A", T01[1] + " 첫 안건을 검토합니다." * 37),
+            ("B", "제가 내일 오후 2시까지 사진을 보내겠습니다." + " 다음 안건을 검토합니다." * 37),
         )
         task = {"title": "사진 전달", "status": "confirmed", "deadline_text": "내일 오후 2시까지",
                 "assignee_segment_id": 2, "segment_ids": [2]}
@@ -607,7 +664,7 @@ class AnalyzerTests(unittest.TestCase):
             response([2], tasks=[task]),
             response([2], tasks=[task]),
         ]
-        result = analyzer.analyze_transcript(turns).result
+        result = analyzer.analyze_transcript(turns, chunk_segments=1).result
         self.assertEqual(result.events, [])
         self.assertEqual([item.segment_ids for item in result.needs_review], [[1]])
         self.assertEqual(result.tasks[0].due_at.isoformat(), "2026-09-20T14:00:00+09:00")
