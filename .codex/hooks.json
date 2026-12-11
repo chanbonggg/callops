@@ -1,0 +1,18 @@
+{
+  "description": "Load the CallOps context routing procedure on new local chats.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^startup$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'CallOps: For the first actionable request, read skills/callops-context-router/SKILL.md from the repository root and follow its routing procedure. Open only the references relevant to the request.'",
+            "timeout": 5,
+            "statusMessage": "Loading CallOps context routing"
+          }
+        ]
+      }
+    ]
+  }
+}
