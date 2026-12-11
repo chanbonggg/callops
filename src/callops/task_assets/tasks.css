@@ -304,6 +304,8 @@ html { scroll-padding-bottom: 76px; }
 .date-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .date-range input[type="date"] { padding-inline: 8px; font-size: 14px; }
 .search-modes > a { min-width: 0; text-align: center; }
+.question-form { grid-template-columns: minmax(0, 1fr); }
+.question-date-range { flex-wrap: wrap; }
 .question-status { display: flex; align-items: center; gap: 8px; }
 .question-spinner {
   flex: 0 0 16px;

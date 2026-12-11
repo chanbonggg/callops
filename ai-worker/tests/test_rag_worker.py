@@ -125,7 +125,7 @@ class RagWorkerTests(unittest.TestCase):
         result = self.invoke('RAG_ANSWER', self.question)
         self.assertEqual(result, {
             'schema_version': 1, 'model_name': 'qwen3:8b', 'model_digest': QWEN_DIGEST,
-            'prompt_version': 'rag-v10', **self.draft, 'segment_ids': ['C1:S1', 'C1:S2'],
+            'prompt_version': 'rag-v11', **self.draft, 'segment_ids': ['C1:S1', 'C1:S2'],
         })
         call = self.client.chat.call_args_list[0].kwargs
         self.assertFalse(call['think'])
@@ -141,6 +141,49 @@ class RagWorkerTests(unittest.TestCase):
         })]
         self.invoke('RAG_ANSWER', self.question, success=False)
         self.assertEqual(self.client.chat.call_count, 2)
+
+    def test_invalid_optional_correction_keeps_grounded_draft(self):
+        self.client.chat.side_effect = [response(self.draft), response({
+            'additional_segment_ids': ['C1:S2'],
+            'correction': dict(self.draft, reason='답변과 이유가 동시에 있음'),
+        })]
+        result = self.invoke('RAG_ANSWER', self.question)
+        self.assertEqual(result['answer'], self.draft['answer'])
+        self.assertEqual(result['segment_ids'], self.draft['segment_ids'])
+
+    def test_relative_dates_use_each_calls_own_local_date(self):
+        self.client.chat.side_effect = [
+            response(self.draft), response({'additional_segment_ids': [], 'correction': None}),
+        ]
+        rows = [
+            dict(self.question['evidence'][0], call_started_at='2026-12-07T01:00:00Z',
+                 text='다음 주 화요일 오후 2시에 교정하고, 이번 주 금요일까지 보내 주세요.'),
+            dict(self.question['evidence'][1], call_id='C2', call_started_at='2026-12-14T01:00:00Z',
+                 text='다음 주 화요일 오후 2시에 교정합니다.'),
+        ]
+        self.invoke('RAG_ANSWER', dict(self.question, evidence=rows))
+        content = json.loads(self.client.chat.call_args_list[0].kwargs['messages'][1]['content'])
+        self.assertEqual(content['evidence'][0]['resolved_dates'], [
+            ['다음 주 화요일 오후 2시', '2026-12-15T14:00'], ['이번 주 금요일', '2026-12-11'],
+        ])
+        self.assertEqual(content['evidence'][1]['resolved_dates'], [
+            ['다음 주 화요일 오후 2시', '2026-12-22T14:00'],
+        ])
+
+    def test_pending_meeting_and_accepted_delivery_answer_separately(self):
+        turns = [
+            '4월 8일 오후 2시에 회의하면 어떨까요?',
+            '아직 확정하지 말아 주세요. 검사표도 보내 주실래요?',
+            '네. 검사표는 제가 보내겠습니다. 며칠까지 보낼지는 아직 정하지 않겠습니다.',
+        ]
+        rows = [dict(self.question['evidence'][0], id=f'C1:S{i}', text=text)
+                for i, text in enumerate(turns, 1)]
+        self.client.chat.return_value = response(self.draft)
+        result = self.invoke('RAG_ANSWER', dict(self.question, evidence=rows,
+                             question='회의 시각과 검사표 마감은 확정됐나요?'))
+        self.assertIn('아직 확정되지 않았습니다', result['answer'])
+        self.assertIn('보내기로 한 항목은 검사표입니다. 마감은 아직 정하지 않았습니다', result['answer'])
+        self.assertEqual(result['segment_ids'], ['C1:S1', 'C1:S2', 'C1:S3'])
 
     def test_uncited_abstention_does_not_return_model_text(self):
         self.client.chat.side_effect = [response({

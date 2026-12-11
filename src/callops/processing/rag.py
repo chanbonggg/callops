@@ -100,6 +100,29 @@ def read_evidence(service, conn, now, request, refs, pins=None):
     return sources
 
 
+def ranked_excerpts(conn, request, vector, now):
+    filters, values = scope(request)
+    query = transcript_query([*filters, 'artifact.rag_indexed'])
+    return conn.execute(f'''WITH eligible AS ({query}),
+        named AS (
+            SELECT DISTINCT counterparty FROM eligible
+            WHERE char_length(counterparty) >= 2 AND strpos(lower(%s), lower(counterparty)) > 0
+        ),
+        ranked AS (
+            SELECT c.excerpts, c.artifact_id, c.position,
+                   c.embedding OPERATOR(callops.<=>) %s::callops.vector AS distance,
+                   f.counterparty
+            FROM callops.rag_chunks c JOIN eligible f ON f.id=c.artifact_id
+            WHERE c.chunk_version=1 AND c.model_digest=%s
+              AND (NOT EXISTS (SELECT 1 FROM named) OR f.counterparty IN (SELECT counterparty FROM named))
+        )
+        SELECT excerpts FROM ranked
+        ORDER BY CASE WHEN (SELECT count(*) FROM named) > 1 THEN
+            row_number() OVER (PARTITION BY counterparty ORDER BY distance, artifact_id, position)
+            ELSE 1 END, distance, artifact_id, position
+        LIMIT %s''', [now, *values, request['q'], vector, EMBED_DIGEST, MAX_RESULTS]).fetchall()
+
+
 class Rag:
     def __init__(self, service, owner):
         self.service = service
@@ -278,13 +301,7 @@ class Rag:
         if any(row['failed'] or not row['rag_indexed'] for row in self.index_state(conn, request, now)):
             conn.execute("UPDATE callops.rag_questions SET error_code='RAG_INDEX_FAILED' WHERE id=%s", (question_id,))
             return
-        filters, values = scope(request)
-        query = transcript_query([*filters, 'artifact.rag_indexed'])
-        rows = conn.execute(f'''WITH eligible AS ({query})
-            SELECT c.excerpts FROM callops.rag_chunks c JOIN eligible f ON f.id=c.artifact_id
-            WHERE c.chunk_version=1 AND c.model_digest=%s
-            ORDER BY c.embedding OPERATOR(callops.<=>) %s::callops.vector, c.artifact_id, c.position
-            LIMIT %s''', [now, *values, EMBED_DIGEST, vector, MAX_RESULTS]).fetchall()
+        rows = ranked_excerpts(conn, request, vector, now)
         refs = {}
         for row in rows:
             for ref in row['excerpts']:
@@ -306,7 +323,7 @@ class Rag:
         if (set(output) != {'schema_version', 'model_name', 'model_digest', 'prompt_version',
                             'answer', 'reason', 'segment_ids'}
                 or output['model_name'] != ANSWER_MODEL or output['model_digest'] != ANSWER_DIGEST
-                or output['prompt_version'] != 'rag-v10'
+                or output['prompt_version'] not in ('rag-v10', 'rag-v11')
                 or (answer is None) == (reason is None)
                 or not isinstance(answer if answer is not None else reason, str)
                 or not (answer if answer is not None else reason).strip()

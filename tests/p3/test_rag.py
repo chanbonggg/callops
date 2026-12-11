@@ -208,6 +208,21 @@ class RagTests(RealResultCase):
         with self.service.transaction() as conn:
             self.assertIsNone(conn.execute('SELECT 1 FROM callops.rag_chunks WHERE artifact_id=%s', (first[1],)).fetchone())
 
+    def test_named_comparison_keeps_evidence_for_both_parties(self):
+        first = self.transcript('가상정밀', '2029-12-31T22:00', '수요일 방문을 합의했어요')
+        second = self.transcript('가상공구', '2029-12-31T23:00', '목요일에 방문하기로 했어요')
+        self.transcript('가상장비', '2029-12-31T23:30', '방문 약속이 먼저예요')
+        self.submit(q='가상정밀과 가상공구 중 어느 쪽 방문이 먼저인가요?')
+        for _ in range(3):
+            job, payload = self.claim_rag('RAG_EMBED')
+            self.complete(job, self.embedding(unit(0 if '먼저' in payload['texts'][0] else 1)))
+        query, _ = self.claim_rag('RAG_EMBED')
+        self.complete(query, self.embedding(unit(0)))
+        answer, payload = self.claim_rag('RAG_ANSWER')
+        ids = {f'{first[1]}:1', f'{second[1]}:1'}
+        self.assertEqual({item['id'] for item in payload['evidence']}, ids)
+        self.complete(answer, self.answer(*sorted(ids)) | {'prompt_version': 'rag-v11'})
+
     def test_expired_index_batch_cannot_publish(self):
         _, artifact = self.transcript('가상 거래처 A', '2029-12-31T22:00', '만료 시험 발화')
         job, _ = self.claim_rag('RAG_EMBED')

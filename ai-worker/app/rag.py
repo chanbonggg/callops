@@ -8,9 +8,10 @@ import re
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import AwareDatetime, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, model_validator
 
-from app.analyzer import MODEL_NAME, TEMPLATE_TOKENS, byte_size, compact_json
+from app.analysis_time import CLOCK, DATE_PHRASES, resolve_date, resolve_time
+from app.analyzer import DELIVERY_WITHDRAWAL, MODEL_NAME, TEMPLATE_TOKENS, UNTIMED_DELIVERY, byte_size, compact_json
 from app.schemas import Speaker, StrictModel, Text
 
 
@@ -20,7 +21,7 @@ EMBED_DIMENSIONS = 1024
 MAX_EMBED_BYTES = 4096
 ANSWER_OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 768}
 ANSWER_PROMPT_BUDGET = ANSWER_OPTIONS["num_ctx"] - ANSWER_OPTIONS["num_predict"] - TEMPLATE_TOKENS
-PROMPT_VERSION = "rag-v10"
+PROMPT_VERSION = "rag-v11"
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 CALL_TIMEZONE = ZoneInfo("Asia/Seoul")
 NUMBER_QUESTION = re.compile(r"몇|얼마")
@@ -158,6 +159,12 @@ def embed_texts(client, texts, *, keep_alive=0):
 
 def request_response(client, prompt, payload, schema, *, allowed_citations=None):
     content = compact_json(payload)
+    if byte_size(prompt) + byte_size(content) > ANSWER_PROMPT_BUDGET and any(
+        "resolved_dates" in row for row in payload["evidence"]
+    ):
+        rows = [{key: value for key, value in row.items() if key != "resolved_dates"}
+                for row in payload["evidence"]]
+        content = compact_json(payload | {"evidence": rows})
     if byte_size(prompt) + byte_size(content) > ANSWER_PROMPT_BUDGET:
         raise ContextTooLong("Question context exceeds its byte budget")
     response_format = schema.model_json_schema()
@@ -200,12 +207,61 @@ def source_order(row):
     return (when is None, datetime.fromisoformat(when) if when else None, row["call_id"], row["start"])
 
 
+def annotate_dates(row, call_evidence):
+    when = row["call_started_at"]
+    local_date = datetime.fromisoformat(when).astimezone(CALL_TIMEZONE).date() if when else None
+    dates = []
+    for match in DATE_PHRASES.finditer(row["text"]):
+        day = resolve_date(match[0], local_date, call_evidence)
+        if day is None:
+            continue
+        clock = re.match(rf"\s+({CLOCK})", row["text"][match.end():])
+        time = resolve_time(clock[1])[0] if clock else None
+        if time is not None:
+            dates.append([match[0] + " " + clock[1].strip(), datetime.combine(day, time).isoformat(timespec="minutes")])
+        elif match["month"] is None and match["short_day"] is None:
+            dates.append([match[0], day.isoformat()])
+    return row | {"resolved_dates": dates} if dates else row
+
+
+def unconfirmed_appointment_answer(query, evidence):
+    if (not all(re.search(term, query) for term in (r"확정", r"마감|기한", r"시각|일정"))
+            or len({row["call_id"] for row in evidence}) != 1):
+        return None
+    proposed, withheld, accepted = [], [], []
+    for row in evidence:
+        text = row["text"]
+        if DELIVERY_WITHDRAWAL.search(text) or re.search(r"확정하겠습니다|로 확정하죠", text):
+            return None
+        if re.search(r"할까요|하면 어떨까요|어떠세요", text):
+            proposed.extend((literal, row["id"]) for literal, value in row.get("resolved_dates", []) if "T" in value)
+        if re.search(r"확정하지\s*말", text):
+            withheld.append(row["id"])
+        if match := UNTIMED_DELIVERY.match(text):
+            accepted.append((match["item"], row["id"]))
+    if len(proposed) == len(withheld) == len(accepted) == 1:
+        (when, offer), = proposed
+        (item, agreement), = accepted
+        return GroundedAnswer(answer=f"약속은 {when}로 제안됐으며 아직 확정되지 않았습니다. "
+                                     f"보내기로 한 항목은 {item}입니다. 마감은 아직 정하지 않았습니다.",
+                              reason=None, segment_ids=[offer, *withheld, agreement])
+    return None
+
+
 def generate_answer(client, query, scope, evidence, prompts):
     if not evidence:
         return no_evidence_answer()
     by_source = {row["id"]: row for row in evidence}
-    evidence = sorted(by_source.values(), key=source_order)
+    texts_by_call = {}
+    for row in by_source.values():
+        texts_by_call.setdefault(row["call_id"], []).append(row["text"])
+    evidence = [annotate_dates(row, texts_by_call[row["call_id"]])
+                for row in sorted(by_source.values(), key=source_order)]
     payload = {"question": query, "scope": scope, "evidence": evidence}
+    task_focus = ""
+    if re.search(r"제가\s*해야|내가\s*해야", query) and re.search(r"각각|기한|마감", query):
+        task_focus = ("\n질문의 '제가'는 사용자이고 scope.counterparty는 통화 상대다. "
+                      "업무마다 수락 발화와 기한을 따로 인용한다. 한 업무의 날짜를 다른 업무에 적용하지 않는다.")
     unresolved_ids = {row["id"] for row in evidence if UNRESOLVED_VALUE.search(row["text"])}
     if unresolved_ids and NUMBER_QUESTION.search(query) and AGREEMENT_WORDS.search(query):
         decision = request_response(client, prompts.evidence, payload, EvidenceDecision)
@@ -217,8 +273,16 @@ def generate_answer(client, query, scope, evidence, prompts):
                 segment_ids=decision.segment_ids,
             )
 
-    draft = draft_answer(client, prompts.answer, payload, by_source)
-    review = request_response(client, prompts.review, payload | {"draft": draft.model_dump()}, AnswerReview)
+    draft = draft_answer(client, prompts.answer + task_focus, payload, by_source)
+    unconfirmed = unconfirmed_appointment_answer(query, evidence)
+    if unconfirmed is not None:
+        return unconfirmed
+    try:
+        review = request_response(client, prompts.review + task_focus, payload | {"draft": draft.model_dump()}, AnswerReview)
+    except ValidationError as error:
+        if any(item["loc"][:1] != ("correction",) for item in error.errors(include_input=False)):
+            raise
+        return draft if draft.segment_ids else no_evidence_answer()
     answer = review.correction if review.correction is not None else draft
     validate_citations(answer.segment_ids, by_source)
     validate_citations(review.additional_segment_ids, by_source)

@@ -9,7 +9,7 @@
   <p class="hint">거래처나 날짜가 기억나는 만큼만 질문하세요.</p>
 </div>
 {{ search_modes('question') }}
-<form class="card" method="post" action="/questions">
+<form class="card question-form" method="post" action="/questions">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label for="question">질문</label>
   <input id="question" name="q" required maxlength="{{ query_limit }}" value="{{ fields.q }}"
@@ -19,7 +19,7 @@
     <summary class="hint">검색 범위 좁히기 (선택)</summary>
     <div class="fields">
       <label>거래처 <input name="counterparty" maxlength="100" value="{{ fields.counterparty }}"></label>
-      <div class="actions">
+      <div class="actions question-date-range">
         <label>시작일 <input type="date" name="from_date" value="{{ fields.from_date }}"></label>
         <label>종료일 <input type="date" name="to_date" value="{{ fields.to_date }}"></label>
       </div>
