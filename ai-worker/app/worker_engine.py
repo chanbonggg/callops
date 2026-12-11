@@ -138,6 +138,8 @@ def analysis_payload(result, *, model, prompt, elapsed):
         events.append({'title': event.title, 'start': event.start_at.isoformat() if event.start_at else None,
                        'confirmed': event.status == 'confirmed',
                        'time_hint': times[:240], 'segment_ids': event.segment_ids})
+        if event.previous is not None:
+            events[-1]['previous_start'] = event.previous_start_at.isoformat() if event.previous_start_at else None
     for task in result.tasks:
         if task.status == 'cancelled':
             reviews.append({'reason': f'{task.title} 할 일 취소', 'segment_ids': task.segment_ids})

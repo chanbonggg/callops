@@ -73,7 +73,7 @@
         {% endif %}
         {% if row.agreement %}
           {% for segment in row.agreement.segment_ids %}
-            <a class="button secondary" href="/recordings/{{ row.recording_id }}/transcripts/{{ row.transcript_id }}#segment-{{ segment }}">전사 근거 보기{% if row.agreement.segment_ids|length > 1 %} · 구간 {{ segment }}{% endif %}</a>
+            <a class="button secondary" href="/recordings/{{ row.evidence_recording_id }}/transcripts/{{ row.transcript_id }}#segment-{{ segment }}">전사 근거 보기{% if row.agreement.segment_ids|length > 1 %} · 구간 {{ segment }}{% endif %}</a>
           {% endfor %}
           <a class="hint standalone" href="/recordings/{{ row.recording_id }}/schedule#candidate-{{ row.candidate_id }}">후보 검토</a>
         {% else %}

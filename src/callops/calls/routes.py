@@ -9,8 +9,9 @@ from starlette.routing import Route
 from starlette.templating import Jinja2Templates
 
 from ..common import Conflict, digest
-from ..schedule.service import review_candidates
 from ..processing.transcript import TRANSCRIPT_WARNINGS
+from ..schedule.routes import prepare_candidate_forms, submit_candidate
+from ..schedule.service import review_candidates
 from ..task_candidates import decide_task_candidate, pending_task_candidates, review_task_candidates
 from ..tasks import due_input, due_label
 from .audio import PCM_PREVIEW_TYPES, media_type, pcm_clip, pcm_preview
@@ -53,7 +54,7 @@ CALL_TIME_ERRORS = METADATA_ERRORS | RETRY_ERRORS | {
 }
 
 
-def routes(service, queue):
+def routes(service, queue, owner):
     def index(request):
         filters = {name: request.query_params.get(name, '') for name in ('counterparty', 'from_date', 'to_date')}
         error = None
@@ -94,7 +95,8 @@ def routes(service, queue):
             return detail(request, form=form, error=message)
         return RedirectResponse(f'/recordings/{recording_id}', status_code=303)
 
-    def detail(request, *, form=None, error=None, retry_error=None):
+    def detail(request, *, form=None, error=None, retry_error=None,
+               schedule_error=None, schedule_draft=None, confirm_past=False):
         recording_id, pinned = request.path_params['recording_id'], request.path_params.get('artifact_id')
         # Read status first so a completed snapshot can include its published results.
         processing = {} if pinned else queue.recording_status(recording_id)
@@ -114,6 +116,8 @@ def routes(service, queue):
         if result and not pinned:
             _, candidates = review_candidates(service, recording_id)
             candidates = [candidate for candidate in candidates if candidate['transcript_id'] == artifact['id']]
+            prepare_candidate_forms(candidates, row, service.clock(), request.path_params.get('candidate_id'),
+                                    schedule_draft, confirm_past)
             pending_tasks = pending_task_candidates(service, recording_id, artifact['id'])
         if pinned or row['classification_status'] != 'BUSINESS_APPROVED':
             processing = None
@@ -121,12 +125,15 @@ def routes(service, queue):
             'row': row, 'artifact': artifact, 'result': result, 'audio_available': audio_available,
             'transcript_warnings': TRANSCRIPT_WARNINGS,
             'call_timezone': CALL_TIMEZONE, 'csrf': request.state.login['csrf'], 'active_nav': 'calls',
-            'pinned': pinned, 'form': form, 'error': error, 'candidates': candidates,
+            'pinned': pinned, 'form': form, 'error': error, 'candidates': candidates, 'schedule_error': schedule_error,
             'pending_tasks': pending_tasks, 'due_label': due_label,
             'processing': processing, 'processing_status': PROCESSING_STATUS, 'retry_error': retry_error,
             'processing_state': processing_state,
             'processing_pending': processing and any(job['status'] in PROCESSING_PENDING for job in processing.values()),
-        }, status_code=409 if error or retry_error else 200)
+        }, status_code=409 if error or retry_error or schedule_error else 200)
+
+    def schedule_candidate(request):
+        return submit_candidate(request, service, owner, detail, f"/recordings/{request.path_params['recording_id']}")
 
     def retry_processing(request):
         recording_id = request.path_params['recording_id']
@@ -225,6 +232,8 @@ def routes(service, queue):
         Route('/recordings/{recording_id:uuid}/metadata', metadata, methods=['POST']),
         Route('/recordings/{recording_id:uuid}/call-time', confirm_call_time, methods=['POST']),
         Route('/recordings/{recording_id:uuid}', detail),
+        Route('/recordings/{recording_id:uuid}/schedule-candidates/{candidate_id:uuid}',
+              schedule_candidate, methods=['POST']),
         Route('/recordings/{recording_id:uuid}/retry/{job_id:uuid}', retry_processing, methods=['POST']),
         Route('/recordings/{recording_id:uuid}/task-candidates', task_candidates, methods=['GET', 'POST']),
         Route('/recordings/{recording_id:uuid}/transcripts/{artifact_id:uuid}', detail, name='transcript'),

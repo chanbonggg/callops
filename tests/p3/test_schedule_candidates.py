@@ -87,6 +87,71 @@ class ScheduleCandidateTests(ProductCase):
         with self.service.transaction() as conn:
             conn.execute("DELETE FROM callops.schedules WHERE source='manual' AND request_id=%s", (request_id,))
 
+    def followup_candidate(self, party, **fields):
+        recording = self.ingest()
+        self.service.update_metadata(recording, party, '2029-12-31T13:00')
+        event = self.event(**fields)
+        if 'confirmed' in event:
+            del event['end']
+        _, artifact, job, data, report = self.prepare_analysis([event], recording=recording)
+        self.assertEqual(self.upload(job, data, report).status_code, 200)
+        candidate, = self.candidates(recording)
+        return recording, artifact, candidate['id']
+
+    def test_followup_reschedules_existing_event_and_keeps_new_evidence(self):
+        csrf = self.login()
+        original, _, candidate = self.followup_candidate('다온정밀', title='시운전')
+        self.assertEqual(self.http('POST', f'{self.review(original)}/{candidate}',
+                                  data={'csrf': csrf, 'revision': 1, 'action': 'approve',
+                                        'title': '시운전', 'start': '2030-01-03T14:00'}).status_code, 303)
+        old, = self.http('GET', '/api/schedules').json()['schedules']
+        followup, transcript, change = self.followup_candidate(
+            '다온정밀', title='시운전', confirmed=True,
+            previous_start='2030-01-03T14:00:00+09:00', start='2030-01-05T10:00:00+09:00',
+        )
+        choice = old['id'] + ':1'
+        page = self.http('GET', f'/recordings/{followup}').text
+        self.assertIn(f'value="{choice}" required checked', page)
+        self.assertIn('변경 전 일정', page)
+        self.assertIn('2030-01-05T10:00', page)
+        self.assertEqual(self.http('GET', '/api/schedules').json()['schedules'], [old])
+        form = {'csrf': csrf, 'revision': 1, 'action': 'approve', 'start': '2030-01-05T10:00',
+                'schedule_target': choice}
+        for _ in range(2):
+            self.assertEqual(self.http('POST', f'{self.review(followup)}/{change}', data=form).status_code, 303)
+        row, = self.http('GET', '/api/schedules').json()['schedules']
+        self.assertEqual((row['id'], row['revision'], row['start_at']),
+                         (old['id'], 2, '2030-01-05T01:00:00+00:00'))
+        self.assertEqual(row['evidence'], [f'/recordings/{followup}/transcripts/{transcript}#segment-1'])
+        self.service.classify(followup, 'PRIVATE_EXCLUDED')
+        self.assertEqual(self.http('GET', '/api/schedules').json()['schedules'], [])
+
+    def test_ambiguous_followup_requires_current_same_party_selection(self):
+        csrf = self.login()
+        targets = {}
+        for party, title in [('다온정밀', '설치'), ('다온정밀', '점검'), ('라온공구', '다른 회사')]:
+            rec, _, candidate = self.followup_candidate(party, title=title, confirmed=True)
+            self.assertEqual(self.http('POST', f'{self.review(rec)}/{candidate}',
+                                      data={'csrf': csrf, 'revision': 1, 'action': 'approve'}).status_code, 303)
+        for row in self.http('GET', '/api/schedules').json()['schedules']:
+            targets[row['title']] = row['id']
+        followup, _, candidate = self.followup_candidate(
+            '다온정밀', title='약속 변경', confirmed=True, previous_start=None, start='2030-01-05T10:00:00+09:00',
+        )
+        path = f'{self.review(followup)}/{candidate}'
+        page = self.http('GET', self.review(followup)).text
+        for title in ('설치', '점검'):
+            self.assertIn(f'value="{targets[title]}:1" required>', page)
+        self.assertNotIn(targets['다른 회사'], page)
+        form = {'csrf': csrf, 'revision': 1, 'action': 'approve'}
+        for choice in ('', targets['다른 회사'] + ':1', targets['점검'] + ':99'):
+            self.assertEqual(self.http('POST', path, data=form | {'schedule_target': choice}).status_code, 409)
+        self.assertEqual(self.http('POST', path, data=form | {'schedule_target': targets['점검'] + ':1'}).status_code, 303)
+        rows = {r['id']: r for r in self.http('GET', '/api/schedules').json()['schedules']}
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[targets['점검']]['start_at'], '2030-01-05T01:00:00+00:00')
+        self.assertEqual(rows[targets['설치']]['revision'], 1)
+
     def test_single_time_candidate_can_be_approved_and_sent(self):
         confirmed = self.event(confirmed=True)
         del confirmed['end']
@@ -323,7 +388,7 @@ class ScheduleCandidateTests(ProductCase):
         self.assertEqual(self.http('GET', path).status_code, 401)
         csrf = self.login()
         detail = self.http('GET', f'/recordings/{recording}')
-        self.assertIn(path, detail.text)
+        self.assertIn('id="schedule-candidates"', detail.text)
         page = self.http('GET', path)
         self.assertEqual(page.status_code, 200)
         self.assertNotIn(f'/recordings/{recording}/transcripts/{artifact}#segment-1', page.text)
@@ -402,6 +467,44 @@ class ScheduleCandidateTests(ProductCase):
         with self.service.transaction() as conn:
             self.assertIsNone(conn.execute('SELECT 1 FROM callops.schedule_approvals WHERE candidate_id=%s',
                                            (candidate['id'],)).fetchone())
+
+    def test_review_candidates_directly_on_call_detail(self):
+        recording, _, job, data, report = self.prepare_analysis([
+            self.event(start=None), self.event(title='거절할 가상 약속'),
+        ])
+        self.assertEqual(self.upload(job, data, report).status_code, 200)
+        first, second = self.candidates(recording)
+        detail = f'/recordings/{recording}'
+        approve_path = f'{detail}/schedule-candidates/{first["id"]}'
+        reject_path = f'{detail}/schedule-candidates/{second["id"]}'
+        approval = {'revision': 1, 'action': 'approve', 'title': '수정한 가상 약속', 'start': '2030-01-03T16:00'}
+
+        csrf = self.login()
+        page = self.http('GET', detail)
+        self.assertIn(f'action="{approve_path}', page.text)
+        self.assertIn(f'action="{reject_path}', page.text)
+        self.assertIn('value="2030-01-03T14:00"', page.text)
+        self.assertIn('value="reject" formnovalidate', page.text)
+        self.assertEqual(self.http('POST', approve_path, data=approval).status_code, 403)
+        past = self.http('POST', approve_path, data=approval | {'csrf': csrf, 'start': '2029-12-31T14:00'})
+        self.assertEqual(past.status_code, 409)
+        self.assertIn('name="confirm_past"', past.text)
+        self.assertIn(approval['title'], past.text)
+        self.assertIn(f'action="{approve_path}', past.text)
+
+        for path, candidate, form in (
+            (approve_path, first, approval),
+            (reject_path, second, {'revision': 1, 'action': 'reject', 'title': '', 'start': ''}),
+        ):
+            response = self.http('POST', path, data=form | {'csrf': csrf})
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(response.headers['location'], f'{detail}#candidate-{candidate["id"]}')
+        page = self.http('GET', detail)
+        self.assertIn('승인됨', page.text)
+        self.assertIn('거절됨', page.text)
+        self.assertIn('value="reopen"', page.text)
+        stored, = self.http('GET', '/api/schedules').json()['schedules']
+        self.assertEqual((stored['title'], stored['start_at']), (approval['title'], '2030-01-03T07:00:00+00:00'))
 
     def test_invalid_worker_evidence_rejects_whole_upload(self):
         recording, _, job, data, report = self.prepare_analysis([self.event(), self.event(segment_ids=[2])])

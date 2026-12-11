@@ -53,6 +53,36 @@ AGREEMENT = ("B", "네, 그 시간으로 합의합니다.")
 
 
 class AnalyzerTests(unittest.TestCase):
+    def test_followup_includes_old_and_new_appointment_times(self):
+        changed = dict(event([1, 2], date="9월 27일", time="오전 10시"), title="시운전",
+                       previous={"date_text": "9월 26일", "time_text": "오후 3시"})
+        self.chat.return_value = response([1, 2], events=[changed])
+        result = analyzer.analyze_transcript(transcript(
+            ("A", "이미 잡은 9월 26일 오후 3시 시운전을 9월 27일 오전 10시로 옮길까요?"),
+            ("B", "네, 9월 27일 오전 10시로 변경하죠."),
+        )).result
+        actual, = analysis_payload(result, model="test", prompt="test", elapsed=0)["events"]
+        self.assertEqual(actual["previous_start"], "2026-09-26T15:00:00+09:00")
+        self.assertEqual(actual["start"], "2026-09-27T10:00:00+09:00")
+
+    def test_followup_without_old_time_stays_a_change_but_same_call_correction_does_not(self):
+        cases = (
+            ("지난번에 잡아 둔 시운전을 9월 27일 오전 10시로 옮길까요?", None, True),
+            ("9월 26일 오후 3시 대신 9월 27일 오전 10시로 잡을까요?",
+             {"date_text": "9월 26일", "time_text": "오후 3시"}, False),
+        )
+        for first, previous, is_followup in cases:
+            with self.subTest(is_followup=is_followup):
+                self.chat.return_value = response([1, 2], events=[
+                    dict(event([1, 2], date="9월 27일", time="오전 10시"), previous=previous),
+                ])
+                result = analyzer.analyze_transcript(transcript(
+                    ("A", first), ("B", "네, 9월 27일 오전 10시로 변경하죠."),
+                )).result
+                actual, = analysis_payload(result, model="test", prompt="test", elapsed=0)["events"]
+                self.assertIs("previous_start" in actual, is_followup)
+                self.assertIsNone(actual.get("previous_start"))
+
     def test_worker_submits_confirmed_single_time_and_date_only_deadline(self):
         turns = transcript(
             ("A", "2026년 9월 26일 토요일 오후 8시에 만나요."),

@@ -17,12 +17,12 @@ from app.analysis_time import (
     DATE_PHRASES, call_clock, date_choices, earlier_deadline_anchor, event_times, literal_calendar_date,
     revised_event, task_deadline, unambiguous_date_deadline,
 )
-from app.schemas import CallAnalysis, Event, ExtractedTask, Extraction, ReviewItem, Summary, Task, Transcript
+from app.schemas import CallAnalysis, Event, ExtractedTask, Extraction, PreviousAppointment, ReviewItem, Summary, Task, Transcript
 
 
 MODEL_NAME = "qwen3:8b"
 MODEL_DIGEST = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
-PROMPT_VERSION = "analysis-v12"
+PROMPT_VERSION = "analysis-v13"
 OPTIONS = {"temperature": 0, "num_ctx": 8192, "num_predict": 2048}
 THINK = False
 ANALYSIS_TIMEOUT = 30 * 60
@@ -41,6 +41,11 @@ UNTIMED_DELIVERY = re.compile(
     r"(?:며칠까지|(?:발송\s*)?기한[은을])[^.!?]*정하지\s*않"
 )
 DELIVERY_WITHDRAWAL = re.compile(r"취소|철회|보내지\s*않|보낼\s*필요\s*없|(?:발송|전달|제출)하지\s*않")
+BOOKED_BEFORE_CALL = re.compile(
+    r"(?:지난번(?:에)?|전에|이미|미리|원래)[^.!?]{0,35}(?:잡|예약|확정|합의|정해)"
+    r"|잡(?:혀|아)\s*(?:있던|있는|둔|놨던)|예약(?:해|돼)\s*(?:둔|있는|있던)"
+)
+RESCHEDULE_WORDS = re.compile(r"옮기|옮겨|변경|바꾸|미루|미뤄|당기|당겨")
 ADJUSTED_DEADLINE = re.compile(r"당겨|늦춰|미뤄")
 HANDOFF = re.compile(r" 및 (?:제출|전달|공유|보내기)$")
 EVENT_VALUE_FIELDS = ("date_text", "time_text")
@@ -649,7 +654,20 @@ def normalize(extraction, transcript):
         start_at, end_at = event_times(event, zone, local_date, evidence)
         if event.status != "cancelled" and (event.status != "confirmed" or start_at is None):
             reviews.append(ReviewItem(reason="일정의 합의 여부 또는 약속 시각 확인", segment_ids=event.segment_ids))
-        events.append(Event(**event.model_dump(), start_at=start_at, end_at=end_at))
+        previous_start = None
+        previous = None
+        if (any(BOOKED_BEFORE_CALL.search(text) for text in evidence)
+                and any(RESCHEDULE_WORDS.search(text) for text in evidence)):
+            previous = event.previous
+            if previous is None and len(unique_events) == 1:
+                previous = PreviousAppointment(date_text=None, time_text=None)
+        if previous is not None:
+            if all(value and any(value in text for text in evidence) for value in
+                   (previous.date_text, previous.time_text)):
+                previous_start, _ = event_times(previous, zone, local_date, evidence)
+        events.append(Event(**event.model_dump(exclude={"previous"}), previous=previous,
+                            start_at=start_at, end_at=end_at,
+                            previous_start_at=previous_start))
     for task in reconcile_task_handoffs(extraction.tasks, segments):
         for event in events:
             prefix = event.title + " 일정 및 "

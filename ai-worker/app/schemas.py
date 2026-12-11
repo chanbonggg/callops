@@ -57,11 +57,17 @@ class Summary(Evidence):
     text: Annotated[Text, Field(max_length=4000)]
 
 
+class PreviousAppointment(StrictModel):
+    date_text: Text | None
+    time_text: Text | None
+
+
 class ExtractedEvent(Evidence):
     title: Title
     status: AnalysisStatus
     date_text: Text | None
     time_text: Text | None
+    previous: PreviousAppointment | None = None
 
 
 class ExtractedTask(Evidence):
@@ -93,6 +99,7 @@ class Extraction(StrictModel):
 class Event(ExtractedEvent):
     start_at: datetime | None
     end_at: datetime | None
+    previous_start_at: datetime | None = None
 
 
 class Task(ExtractedTask):

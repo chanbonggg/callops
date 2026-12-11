@@ -357,18 +357,22 @@ class Service:
         conn.execute('''UPDATE callops.recordings SET deletion_state='REQUESTED',
             counterparty=NULL,call_started_at=NULL,call_time_source=NULL,call_time_trusted=false
             WHERE id=%s''', (recording_id,))
-        conn.execute('DELETE FROM callops.schedule_candidates WHERE recording_id=%s', (recording_id,))
+        conn.execute('''DELETE FROM callops.schedule_candidates c WHERE c.recording_id=%s
+            OR (c.is_reschedule AND EXISTS (
+                SELECT 1 FROM callops.schedules s WHERE s.id=c.logical_item_id AND s.recording_id=%s
+            ))''', (recording_id, recording_id))
         conn.execute('DELETE FROM callops.task_candidates WHERE recording_id=%s', (recording_id,))
         conn.execute('''UPDATE callops.tasks SET recording_id=NULL,title=NULL,due_at=NULL,due_date=NULL,status=NULL,
             completed_at=NULL,deleted_at=COALESCE(deleted_at,%s),revision=revision+1
             WHERE recording_id=%s''', (self.clock(), recording_id))
         conn.execute('''WITH removed_schedules AS (
-            UPDATE callops.schedules SET recording_id=NULL,title=NULL,start_at=NULL,end_at=NULL,
+            UPDATE callops.schedules SET recording_id=CASE WHEN recording_id=%s THEN NULL ELSE recording_id END,
+                last_reschedule_recording_id=NULL,title=NULL,start_at=NULL,end_at=NULL,
                 approved_candidate_id=NULL,approved_revision=NULL,deleted_at=%s,revision=revision+1
-            WHERE recording_id=%s RETURNING id
+            WHERE recording_id=%s OR last_reschedule_recording_id=%s RETURNING id
         )
         UPDATE callops.mock_calendar_events e SET title=NULL,start_at=NULL,end_at=NULL
-        FROM removed_schedules s WHERE e.event_id=s.id''', (self.clock(), recording_id))
+        FROM removed_schedules s WHERE e.event_id=s.id''', (recording_id, self.clock(), recording_id, recording_id))
         conn.execute("UPDATE callops.jobs SET status='CANCELLED',rag_input=NULL WHERE recording_id=%s", (recording_id,))
         conn.execute('''UPDATE callops.attempts SET cleanup_requested=true WHERE job_id IN
             (SELECT id FROM callops.jobs WHERE recording_id=%s)''', (recording_id,))

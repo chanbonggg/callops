@@ -208,20 +208,12 @@
 {% endif %}
 
 {% if not pinned and not editable %}
-<section class="card">
-  <div class="call-heading">
-    <h2>일정 후보</h2>
-    {% if candidates and candidates[0].status in ('NEEDS_CONFIRMATION', 'AWAITING_APPROVAL') %}
-    <span class="count schedule-pending">확인 필요</span>
-    {% endif %}
-  </div>
-  {% if candidates %}
-  <p class="hint">{{ candidates[0].title }}
-    {%- if candidates[0].start_at %} · {{ call_date(candidates[0].start_at, call_timezone) }}
-    {%- elif candidates[0].time_hint %} · {{ candidates[0].time_hint }}{% endif %}
-    {%- if candidates|length > 1 %} 외 {{ candidates|length - 1 }}건{% endif %}</p>
-  {% else %}<p class="hint">표시할 일정 후보가 없습니다.</p>{% endif %}
-  <a class="button secondary standalone" href="{{ recording_url }}/schedule">일정 후보 검토</a>
+<section class="card" id="schedule-candidates">
+  <div class="call-heading"><h2>일정 후보</h2></div>
+  {% set recording = row %}
+  {% set inline_schedule_review = true %}
+  {% set candidate_url = recording_url ~ '/schedule-candidates' %}
+  {% include "candidate_forms.html" %}
 </section>
 {% if row.classification_status == 'BUSINESS_APPROVED' %}
 <section class="card">

@@ -8,7 +8,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from ..calls.service import CALL_TIMEZONE
-from ..common import Conflict, digest
+from ..common import Conflict, digest, identifier
 
 
 LOCAL_TIME = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?'
@@ -113,7 +113,9 @@ def validated_events(events, transcript):
             raise ValueError('Invalid schedule candidate')
         fields = {'title', 'start', 'time_hint', 'segment_ids'}
         legacy = set(event) == fields | {'end'}
-        if not legacy and (set(event) != fields | {'confirmed'} or type(event['confirmed']) is not bool):
+        reschedule = 'previous_start' in event
+        if not legacy and (set(event) != fields | {'confirmed'} | ({'previous_start'} if reschedule else set())
+                           or type(event['confirmed']) is not bool):
             raise ValueError('Invalid schedule candidate')
         ids = event['segment_ids']
         if (not isinstance(ids, list) or not 1 <= len(ids) <= 10
@@ -123,20 +125,23 @@ def validated_events(events, transcript):
         title, start, end = event_fields(event['title'], event['start'], event.get('end'))
         status = review_status(start, end is not None if legacy else event['confirmed'])
         hint = checked_text(event['time_hint'], 240)
-        key = (title, start, status, hint, tuple(sorted(ids)))
+        previous_start = event_time(event.get('previous_start'))
+        key = (title, start, status, hint, tuple(sorted(ids)), reschedule, previous_start)
         if key in seen:
             continue
         seen.add(key)
-        candidates.append((title, start, end, hint, ids, status))
+        candidates.append((title, start, end, hint, ids, status, reschedule, previous_start))
     return candidates
 
 
 def store_candidates(conn, job, expires_at, candidates):
-    for position, (title, start, end, hint, ids, status) in enumerate(candidates, 1):
+    for position, (title, start, end, hint, ids, status, reschedule, previous_start) in enumerate(candidates, 1):
         conn.execute('''INSERT INTO callops.schedule_candidates
-            (id,recording_id,analysis_job_id,position,title,start_at,end_at,time_hint,segment_ids,status,expires_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
-            (uuid4(), job['recording_id'], job['id'], position, title, start, end, hint, ids, status, expires_at))
+            (id,recording_id,analysis_job_id,position,title,start_at,end_at,time_hint,segment_ids,status,expires_at,
+             is_reschedule,previous_start_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+            (uuid4(), job['recording_id'], job['id'], position, title, start, end, hint, ids, status, expires_at,
+             reschedule, previous_start))
 
 
 ACTIVE_CANDIDATES = '''SELECT c.*, f.id AS transcript_id FROM callops.schedule_candidates c
@@ -155,6 +160,15 @@ def require_reviewable(recording):
         raise Conflict('SCHEDULE_UNAVAILABLE')
 
 
+RESCHEDULE_TARGETS = '''SELECT s.id,s.title,s.start_at,s.revision
+    FROM callops.schedules s JOIN callops.recordings r ON r.id=s.recording_id
+    WHERE s.source='call' AND s.deleted_at IS NULL AND r.id<>%s
+      AND r.classification_status='BUSINESS_APPROVED' AND r.deletion_state='NONE'
+      AND lower(r.counterparty)=lower(%s)
+      AND NOT EXISTS (SELECT 1 FROM callops.calendar_deliveries d
+                      WHERE d.logical_item_id=s.id AND d.status='UNKNOWN')'''
+
+
 def review_candidates(service, recording_id):
     with service.transaction() as conn:
         recording = service.recording(conn, recording_id)
@@ -162,6 +176,18 @@ def review_candidates(service, recording_id):
         now = service.clock()
         rows = conn.execute(ACTIVE_CANDIDATES + ' ORDER BY j.pipeline_version DESC,c.position',
                             (recording_id, now, now)).fetchall()
+        if any(row['is_reschedule'] and row['status'] in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION') for row in rows):
+            targets = conn.execute(RESCHEDULE_TARGETS + ' ORDER BY s.start_at,s.id',
+                                   (recording_id, recording['counterparty'])).fetchall()
+            for row in rows:
+                if not row['is_reschedule']:
+                    continue
+                previous = row['previous_start_at']
+                matches = [target for target in targets if (
+                    target['start_at'] == previous if previous is not None
+                    else target['title'].casefold() == row['title'].casefold()
+                )]
+                row.update(reschedule_targets=targets, suggested_schedule=matches[0]['id'] if len(matches) == 1 else None)
     return recording, rows
 
 
@@ -170,7 +196,7 @@ def list_schedules(service):
         now = service.clock()
         return conn.execute('''SELECT s.id,s.source,s.title,s.start_at,s.revision,s.recording_id,r.counterparty,
                 s.approved_revision,d.status AS delivery_status,d.revision AS delivery_revision,
-                c.start_at AS agreement_start_at,
+                c.start_at AS agreement_start_at,c.recording_id AS evidence_recording_id,
                 d.candidate_id AS delivery_candidate_id,f.id AS transcript_id,
                 CASE WHEN f.id IS NOT NULL THEN a.candidate_id END AS candidate_id,
                 CASE WHEN f.id IS NOT NULL THEN a.snapshot END AS agreement,
@@ -189,7 +215,7 @@ def list_schedules(service):
             ORDER BY s.start_at,s.id''', (now, now)).fetchall()
 
 
-def store_approval(conn, candidate, actor, now):
+def store_approval(conn, candidate, actor, now, *, reschedule=None):
     logical_id = candidate['logical_item_id']
     candidate_id, revision = candidate['id'], candidate['revision']
     title, start = candidate['title'], candidate['start_at']
@@ -199,10 +225,15 @@ def store_approval(conn, candidate, actor, now):
         conn.execute('''INSERT INTO callops.schedules (id,source,recording_id,title,start_at)
             VALUES (%s,'call',%s,%s,%s)''', (logical_id, candidate['recording_id'], title, start))
         conn.execute('UPDATE callops.schedule_candidates SET logical_item_id=%s WHERE id=%s', (logical_id, candidate_id))
+    elif reschedule is not None:
+        conn.execute('UPDATE callops.schedule_candidates SET logical_item_id=%s WHERE id=%s', (logical_id, candidate_id))
+    if new_schedule or reschedule is not None:
         conn.execute('UPDATE callops.recordings SET output_decision_version=output_decision_version+1 WHERE id=%s',
                      (candidate['recording_id'],))
     snapshot = {'title': title, 'start_at': start.isoformat(),
                 'transcript_id': str(candidate['transcript_id']), 'segment_ids': candidate['segment_ids']}
+    if reschedule is not None:
+        snapshot['previous_start_at'] = reschedule['start_at'].isoformat()
     checksum = digest(json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode('utf-8'))
     conn.execute('''INSERT INTO callops.schedule_approvals
         (candidate_id,revision,schedule_id,actor,approved_at,snapshot,snapshot_sha256)
@@ -210,12 +241,29 @@ def store_approval(conn, candidate, actor, now):
     if new_schedule:
         conn.execute('UPDATE callops.schedules SET approved_candidate_id=%s,approved_revision=%s WHERE id=%s',
                      (candidate_id, revision, logical_id))
+    elif reschedule is not None:
+        conn.execute('''UPDATE callops.schedules SET start_at=%s,end_at=NULL,revision=revision+1,
+            approved_candidate_id=%s,approved_revision=%s,last_reschedule_recording_id=%s
+            WHERE id=%s''', (start, candidate_id, revision, candidate['recording_id'], logical_id))
     else:
         # A later analysis may link to this schedule without adopting its proposal.
         conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=NULL,
             approved_revision=%s,revision=revision+1 WHERE id=%s AND approved_candidate_id=%s AND deleted_at IS NULL''',
                      (title, start, revision, logical_id, candidate_id))
     return logical_id
+
+
+def reschedule_target(conn, recording, value):
+    schedule, _, revision = (value or '').partition(':')
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', schedule) or not re.fullmatch(
+        r'[1-9][0-9]{0,18}', revision
+    ):
+        raise Conflict('RESCHEDULE_TARGET_REQUIRED')
+    target = conn.execute(RESCHEDULE_TARGETS + ' AND s.id=%s FOR UPDATE OF s',
+                          (recording['id'], recording['counterparty'], identifier(schedule))).fetchone()
+    if target is None or target['revision'] != int(revision):
+        raise Conflict('STALE_RESCHEDULE_TARGET')
+    return target
 
 
 def change_candidate(service, recording_id, candidate_id, actor, form):
@@ -238,7 +286,7 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
         if action == 'edit':
             if status != form.get('status'):
                 raise Conflict('STALE_SCHEDULE_CANDIDATE')
-            if status == 'REJECTED':
+            if status == 'REJECTED' or (candidate['is_reschedule'] and status == 'APPROVED'):
                 raise Conflict('SCHEDULE_ALREADY_DECIDED')
             title, start = schedule_fields(form, required=False)
             if ((title, start) != (candidate['title'], candidate['start_at'])
@@ -257,19 +305,30 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
 
         target = 'APPROVED' if action == 'approve' else 'REJECTED'
         if submitted_fields:
-            title, start = schedule_fields(form)
+            fields = {'title': candidate['title'], 'start': form.get('start')} if candidate['is_reschedule'] else form
+            title, start = schedule_fields(fields)
         if status == target:
-            if submitted_fields and (title, start) != (candidate['title'], candidate['start_at']):
+            if candidate['is_reschedule'] and target == 'APPROVED':
+                if (form.get('schedule_target', '').partition(':')[0] != str(candidate['logical_item_id'])
+                        or (submitted_fields and start != candidate['start_at'])):
+                    raise Conflict('STALE_RESCHEDULE_TARGET')
+            elif submitted_fields and (title, start) != (candidate['title'], candidate['start_at']):
                 raise Conflict('STALE_SCHEDULE_CANDIDATE')
             return
         if status in ('APPROVED', 'REJECTED'):
             raise Conflict('SCHEDULE_ALREADY_DECIDED')
         logical_id = candidate['logical_item_id']
         if target == 'APPROVED':
+            reschedule = None
+            if candidate['is_reschedule']:
+                reschedule = reschedule_target(conn, recording, form.get('schedule_target'))
+                candidate['logical_item_id'] = reschedule['id']
             if not submitted_fields and status != 'AWAITING_APPROVAL':
                 raise Conflict('SCHEDULE_TIMES_REQUIRED')
             if not submitted_fields:
                 title, start = candidate['title'], candidate['start_at']
+            if reschedule is not None:
+                title = reschedule['title']
             if start <= now and form.get('confirm_past') != 'yes':
                 raise Conflict('PAST_SCHEDULE_CONFIRMATION')
             artifact = conn.execute('SELECT * FROM callops.artifacts WHERE id=%s', (candidate['transcript_id'],)).fetchone()
@@ -279,10 +338,10 @@ def change_candidate(service, recording_id, candidate_id, actor, form):
                 raise Conflict('SCHEDULE_UNAVAILABLE')
             if start <= now and form.get('confirm_past') != 'yes':
                 raise Conflict('PAST_SCHEDULE_CONFIRMATION')
-            if submitted_fields and (title, start) != (candidate['title'], candidate['start_at']):
+            if (submitted_fields or reschedule is not None) and (title, start) != (candidate['title'], candidate['start_at']):
                 conn.execute('''UPDATE callops.schedule_candidates SET title=%s,start_at=%s,end_at=NULL
                     WHERE id=%s''', (title, start, candidate_id))
                 candidate.update(title=title, start_at=start)
-            logical_id = store_approval(conn, candidate, actor, now)
+            logical_id = store_approval(conn, candidate, actor, now, reschedule=reschedule)
         conn.execute('''UPDATE callops.schedule_candidates SET status=%s,logical_item_id=%s,decided_by=%s,decided_at=%s
             WHERE id=%s''', (target, logical_id, actor, now, candidate_id))

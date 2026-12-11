@@ -23,7 +23,10 @@ FORM_ERRORS = {
     'STALE_SCHEDULE_CANDIDATE': '다른 화면에서 후보가 바뀌었습니다. 아래 최신 내용을 확인하세요.',
     'SCHEDULE_ALREADY_DECIDED': '이 후보는 이미 결정되었습니다. 최신 상태를 확인하세요.',
     'SCHEDULE_TIMES_REQUIRED': '승인하려면 약속 시각을 확인하고 저장하세요.',
+    'SCHEDULE_UNAVAILABLE': '이 일정 후보를 검토할 수 없습니다. 최신 상태를 확인하세요.',
     'PAST_SCHEDULE_CONFIRMATION': '이미 시작 시각이 지났습니다. 아래에서 확인한 뒤 승인하세요.',
+    'RESCHEDULE_TARGET_REQUIRED': '변경할 기존 일정을 선택하세요.',
+    'STALE_RESCHEDULE_TARGET': '기존 일정이 바뀌었습니다. 최신 시각을 확인한 뒤 다시 선택하세요.',
     'INPUT_CORRUPT': '전사 근거를 확인할 수 없어 승인하지 않았습니다.',
     'INPUT_MISSING': '전사 근거를 확인할 수 없어 승인하지 않았습니다.',
 }
@@ -90,7 +93,7 @@ def month_view(rows, selected):
 def schedule_json(row):
     from_call = row['source'] == 'call'
     agreement = row.get('agreement')
-    evidence = [f"/recordings/{row['recording_id']}/transcripts/{row['transcript_id']}#segment-{segment}"
+    evidence = [f"/recordings/{row['evidence_recording_id']}/transcripts/{row['transcript_id']}#segment-{segment}"
                 for segment in agreement['segment_ids']] if agreement else []
     status = (row['delivery_status'] or 'NOT_SENT') if from_call else None
     return {'id': str(row['id']), 'source': row['source'], 'title': row['title'], 'revision': row['revision'],
@@ -120,45 +123,62 @@ def local_slot(title, start):
             'start': start.isoformat()}
 
 
+def prepare_candidate_forms(candidates, recording, now, candidate_id=None, draft=None, confirm_past=False):
+    for candidate in candidates:
+        pending = candidate['status'] in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION')
+        start, assumed_year = (candidate_start(candidate, recording, now) if pending
+                               else (candidate['start_at'], False))
+        local = start.astimezone(CALL_TIMEZONE) if start else None
+        candidate.update(
+            form_title=candidate['title'],
+            form_start=local.replace(tzinfo=None).isoformat(timespec='seconds' if local.second else 'minutes') if local else '',
+            assumed_year=assumed_year, past=bool(start and start <= now), has_draft=False,
+        )
+        if candidate['is_reschedule']:
+            choices = []
+            for target in candidate.get('reschedule_targets', ()):
+                choice = f"{target['id']}:{target['revision']}"
+                selected = (choice == draft.get('schedule_target') if draft and candidate['id'] == candidate_id
+                            else target['id'] == candidate.get('suggested_schedule'))
+                choices.append(target | {'label': local_slot(target['title'], target['start_at']),
+                                         'choice': choice, 'selected': selected})
+            candidate['reschedule_targets'] = choices
+        if (draft and candidate['id'] == candidate_id
+                and str(candidate['revision']) == draft.get('revision') and pending):
+            candidate.update(form_title=draft.get('title', ''), form_start=draft.get('start', ''),
+                             assumed_year=False, past=confirm_past, has_draft=True)
+
+
+def submit_candidate(request, service, owner, render, path):
+    recording_id, candidate_id = request.path_params['recording_id'], request.path_params['candidate_id']
+    form = request.state.form
+    try:
+        change_candidate(service, recording_id, candidate_id, owner, form)
+    except Conflict as error:
+        code = str(error)
+        message = FORM_ERRORS.get(code)
+        if message is None:
+            raise
+        draft = form if (form.get('action') == 'approve' and ('title' in form or 'start' in form)
+                         and code in ('INVALID_SCHEDULE_FIELDS', 'PAST_SCHEDULE_CONFIRMATION',
+                                      'INPUT_CORRUPT', 'INPUT_MISSING', 'RESCHEDULE_TARGET_REQUIRED')) else None
+        return render(request, schedule_error=message, schedule_draft=draft,
+                      confirm_past=code == 'PAST_SCHEDULE_CONFIRMATION')
+    return RedirectResponse(f'{path}#candidate-{candidate_id}', status_code=303)
+
+
 def routes(service, owner):
-    def page(request, error=None, draft=None, confirm_past=False):
+    def page(request, *, schedule_error=None, schedule_draft=None, confirm_past=False):
         recording, candidates = review_candidates(service, request.path_params['recording_id'])
-        now = service.clock()
-        for candidate in candidates:
-            pending = candidate['status'] in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION')
-            start, assumed_year = (candidate_start(candidate, recording, now) if pending
-                                   else (candidate['start_at'], False))
-            local = start.astimezone(CALL_TIMEZONE) if start else None
-            candidate.update(
-                form_title=candidate['title'],
-                form_start=local.strftime('%Y-%m-%dT%H:%M:%S' if local.second else '%Y-%m-%dT%H:%M') if local else '',
-                assumed_year=assumed_year, past=bool(start and start <= now), has_draft=False,
-            )
-            if (draft and candidate['id'] == request.path_params['candidate_id']
-                    and str(candidate['revision']) == draft.get('revision')
-                    and pending):
-                candidate.update(form_title=draft.get('title', ''), form_start=draft.get('start', ''),
-                                 assumed_year=False, past=confirm_past, has_draft=True)
+        prepare_candidate_forms(candidates, recording, service.clock(), request.path_params.get('candidate_id'),
+                                schedule_draft, confirm_past)
         return TEMPLATES.TemplateResponse(request, 'review.html', {
             'recording': recording, 'candidates': candidates, 'csrf': request.state.login['csrf'],
-            'error': error,
-        }, status_code=409 if error else 200)
+            'schedule_error': schedule_error,
+        }, status_code=409 if schedule_error else 200)
 
     def submit(request):
-        recording_id, candidate_id = request.path_params['recording_id'], request.path_params['candidate_id']
-        form = request.state.form
-        try:
-            change_candidate(service, recording_id, candidate_id, owner, form)
-        except Conflict as error:
-            code = str(error)
-            message = FORM_ERRORS.get(code)
-            if message is None:
-                raise
-            draft = form if (form.get('action') == 'approve' and ('title' in form or 'start' in form)
-                             and code in ('INVALID_SCHEDULE_FIELDS', 'PAST_SCHEDULE_CONFIRMATION',
-                                          'INPUT_CORRUPT', 'INPUT_MISSING')) else None
-            return page(request, message, draft, code == 'PAST_SCHEDULE_CONFIRMATION')
-        return RedirectResponse(f'/recordings/{recording_id}/schedule#candidate-{candidate_id}', status_code=303)
+        return submit_candidate(request, service, owner, page, f"/recordings/{request.path_params['recording_id']}/schedule")
 
     def schedules(request, error=None):
         now = service.clock()

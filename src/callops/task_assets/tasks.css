@@ -254,6 +254,7 @@ html { scroll-padding-bottom: 76px; }
 .schedule-review { grid-template-columns: minmax(0, 1fr); }
 .review-heading .hint { margin-top: 3px; }
 .review-card { grid-template-columns: minmax(0, 1fr); gap: 9px; scroll-margin-top: 12px; }
+#schedule-candidates .review-card + .review-card { border-top: 1px solid var(--line); padding-top: 12px; }
 .review-card input:disabled { color: var(--muted); opacity: 1; font-size: 14px; }
 .past-confirmation { display: flex; align-items: flex-start; gap: 8px; }
 .review-card .past-confirmation input { width: auto; min-height: 0; margin: 4px 0 0; }

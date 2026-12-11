@@ -1,0 +1,67 @@
+{% set labels = {'NEEDS_CONFIRMATION': '확인 필요', 'APPROVED': '승인됨', 'REJECTED': '거절됨'} %}
+  {% if schedule_error %}<p class="notice" role="alert">{{ schedule_error }}</p>{% endif %}
+  {% for candidate in candidates %}
+    {% set anchor = 'candidate-' ~ candidate.id %}
+    {% set pending = candidate.status in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION') %}
+    {% set target = candidate_url ~ '/' ~ candidate.id %}
+    <form id="{{ anchor }}" class="{{ 'fields' if inline_schedule_review else 'card' }} review-card"
+          method="post" action="{{ target }}{{ '#schedule-candidates' if inline_schedule_review else '' }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="revision" value="{{ candidate.revision }}">
+      <div class="schedule-heading">
+        <label for="{{ anchor }}-title">제목</label>
+        {% if candidate.status in labels %}<span class="count">{{ labels[candidate.status] }}</span>{% endif %}
+      </div>
+      <input id="{{ anchor }}-title" value="{{ candidate.form_title }}"
+             {% if pending and not candidate.is_reschedule %}name="title" maxlength="160" required{% else %}disabled{% endif %}>
+      {% if pending and candidate.is_reschedule %}
+        {% if candidate.reschedule_targets %}
+          <fieldset>
+            <legend>변경 전 일정</legend>
+            {% for item in candidate.reschedule_targets %}
+              <label class="past-confirmation">
+                <input type="radio" name="schedule_target" value="{{ item.choice }}" required{% if item.selected %} checked{% endif %}>
+                {{ item.title }} · {{ item.label.date_label }} {{ item.label.time_label }}
+              </label>
+            {% endfor %}
+          </fieldset>
+        {% else %}
+          <p class="hint">같은 상대의 변경 가능한 등록 일정이 없습니다.</p>
+        {% endif %}
+      {% endif %}
+      <label for="{{ anchor }}-start">{{ '변경 후' if candidate.is_reschedule else '약속' }} 날짜·시각 · 한국 시간</label>
+      {% if pending %}
+        <input id="{{ anchor }}-start" name="start" type="datetime-local" step="1" required
+               value="{{ candidate.form_start }}">
+        {% if candidate.has_draft and candidate.form_start %}
+          <p class="hint">입력한 약속 시각 · {{ candidate.form_start }}</p>
+        {% endif %}
+        {% if candidate.assumed_year %}
+          <p class="hint">현재 한국 연도({{ candidate.form_start[:4] }}년)로 채웠습니다. 약속 연도를 확인하세요.</p>
+        {% endif %}
+      {% else %}
+        <input id="{{ anchor }}-start" disabled
+               value="{{ candidate.form_start|replace('T', ' ') if candidate.form_start else '미확인' }}">
+      {% endif %}
+      {% if pending and candidate.time_hint %}
+        <p class="hint">분석 시각 표현 · {{ candidate.time_hint }}</p>
+      {% endif %}
+      {% if pending and not candidate.form_start and not recording.call_time_trusted %}
+        <a href="{{ recording_url }}#call-time">실제 통화 시각 확인</a>
+      {% endif %}
+      {% if pending %}
+        {% if candidate.past %}
+          <label class="past-confirmation"><input type="checkbox" name="confirm_past" value="yes">이미 시작 시각이 지났습니다. 확인했습니다.</label>
+        {% endif %}
+        <div class="actions">
+          <button class="secondary" name="action" value="reject" formnovalidate>거절</button>
+          <button class="primary" name="action" value="approve"
+                  {% if candidate.is_reschedule and not candidate.reschedule_targets %}disabled{% endif %}>{{ '기존 일정 변경 승인' if candidate.is_reschedule else '승인' }}</button>
+        </div>
+      {% elif candidate.status == 'REJECTED' %}
+        <button class="secondary standalone" name="action" value="reopen">다시 검토</button>
+      {% endif %}
+    </form>
+  {% else %}
+    <p class="empty">검토할 일정 후보가 없습니다.</p>
+  {% endfor %}

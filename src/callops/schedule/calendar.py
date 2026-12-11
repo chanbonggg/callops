@@ -97,7 +97,8 @@ def send_schedule(service, candidate_id, revision):
 LINKED_SCHEDULE = '''SELECT s.id,s.recording_id,s.title,s.start_at,s.revision,s.deleted_at,
         d.synced_schedule_revision,d.synced_event_version,e.version AS remote_version,e.deleted AS remote_deleted,
         e.title AS remote_title,e.start_at AS remote_start_at,
-        CASE WHEN f.id IS NOT NULL THEN a.snapshot END AS agreement
+        CASE WHEN f.id IS NOT NULL THEN a.snapshot END AS agreement,
+        c.recording_id AS evidence_recording_id
     FROM callops.schedules s
     JOIN callops.recordings r ON r.id=s.recording_id
     JOIN callops.calendar_deliveries d ON d.logical_item_id=s.id AND d.status='SUCCEEDED'
@@ -145,7 +146,7 @@ def linked_calendar_json(row):
             'current': event_payload(row['title'], row['start_at']),
             'remote': event_payload(row['remote_title'], row['remote_start_at']),
             'agreement': {key: value for key, value in agreement.items() if key != 'end_at'} if agreement else None,
-            'evidence': [f"/recordings/{row['recording_id']}/transcripts/{agreement['transcript_id']}#segment-{segment}"
+            'evidence': [f"/recordings/{row['evidence_recording_id']}/transcripts/{agreement['transcript_id']}#segment-{segment}"
                          for segment in agreement['segment_ids']] if agreement else []}
 
 
@@ -219,7 +220,8 @@ def change_linked_calendar(service, schedule_id, form):
             version = write_mock_event(conn, schedule_id, fields)
         if fields is None:
             conn.execute('''UPDATE callops.schedules SET title=NULL,start_at=NULL,end_at=NULL,
-                approved_candidate_id=NULL,approved_revision=NULL,deleted_at=%s,revision=revision+1 WHERE id=%s''',
+                approved_candidate_id=NULL,approved_revision=NULL,last_reschedule_recording_id=NULL,
+                deleted_at=%s,revision=revision+1 WHERE id=%s''',
                          (service.clock(), schedule_id))
         else:
             conn.execute('''UPDATE callops.schedules SET title=%s,start_at=%s,end_at=NULL,revision=revision+1

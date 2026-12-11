@@ -2,8 +2,7 @@
 {% set active_nav = 'calls' %}
 {% set main_class = 'schedule-review' %}
 {% set recording_url = '/recordings/' ~ recording.id %}
-{% set review_url = recording_url ~ '/schedule' %}
-{% set labels = {'NEEDS_CONFIRMATION': '확인 필요', 'APPROVED': '승인됨', 'REJECTED': '거절됨'} %}
+{% set candidate_url = recording_url ~ '/schedule' %}
 {% block title %}일정 후보 검토{% endblock %}
 {% block content %}
   <a class="back" href="{{ recording_url }}"><img src="/task-assets/back.svg" width="15" height="15" alt="">통화 상세</a>
@@ -11,53 +10,5 @@
     <h1>일정 후보 검토</h1>
     <p class="hint">{{ recording.counterparty or '상대 미확인' }}</p>
   </div>
-  {% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
-  {% for candidate in candidates %}
-    {% set anchor = 'candidate-' ~ candidate.id %}
-    {% set pending = candidate.status in ('AWAITING_APPROVAL', 'NEEDS_CONFIRMATION') %}
-    {% set target = review_url ~ '/' ~ candidate.id %}
-    <form id="{{ anchor }}" class="card review-card" method="post" action="{{ target }}">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="revision" value="{{ candidate.revision }}">
-      <div class="schedule-heading">
-        <label for="{{ anchor }}-title">제목</label>
-        {% if candidate.status in labels %}<span class="count">{{ labels[candidate.status] }}</span>{% endif %}
-      </div>
-      <input id="{{ anchor }}-title" value="{{ candidate.form_title }}"
-             {% if pending %}name="title" maxlength="160" required{% else %}disabled{% endif %}>
-      <label for="{{ anchor }}-start">약속 날짜·시각 · 한국 시간</label>
-      {% if pending %}
-        <input id="{{ anchor }}-start" name="start" type="datetime-local" step="1" required
-               value="{{ candidate.form_start }}">
-        {% if candidate.has_draft and candidate.form_start %}
-          <p class="hint">입력한 약속 시각 · {{ candidate.form_start }}</p>
-        {% endif %}
-        {% if candidate.assumed_year %}
-          <p class="hint">현재 한국 연도({{ candidate.form_start[:4] }}년)로 채웠습니다. 약속 연도를 확인하세요.</p>
-        {% endif %}
-      {% else %}
-        <input id="{{ anchor }}-start" disabled
-               value="{{ candidate.form_start|replace('T', ' ') if candidate.form_start else '미확인' }}">
-      {% endif %}
-      {% if pending and candidate.time_hint %}
-        <p class="hint">분석 시각 표현 · {{ candidate.time_hint }}</p>
-      {% endif %}
-      {% if pending and not candidate.form_start and not recording.call_time_trusted %}
-        <a href="{{ recording_url }}#call-time">실제 통화 시각 확인</a>
-      {% endif %}
-      {% if pending %}
-        {% if candidate.past %}
-          <label class="past-confirmation"><input type="checkbox" name="confirm_past" value="yes">이미 시작 시각이 지났습니다. 확인했습니다.</label>
-        {% endif %}
-        <div class="actions">
-          <button class="secondary" name="action" value="reject" formnovalidate>거절</button>
-          <button class="primary" name="action" value="approve">승인</button>
-        </div>
-      {% elif candidate.status == 'REJECTED' %}
-        <button class="secondary standalone" name="action" value="reopen">다시 검토</button>
-      {% endif %}
-    </form>
-  {% else %}
-    <p class="empty">검토할 일정 후보가 없습니다.</p>
-  {% endfor %}
+  {% include "candidate_forms.html" %}
 {% endblock %}
