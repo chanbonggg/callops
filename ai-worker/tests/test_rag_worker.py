@@ -103,7 +103,7 @@ class RagWorkerTests(unittest.TestCase):
             ('RAG_ANSWER', dict(self.question, evidence=[dict(self.question['evidence'][0], path='/tmp/data')])),
         ):
             with self.subTest(stage=stage, fields=list(payload)):
-                self.invoke(stage, payload, success=False)
+                self.invoke(stage, payload, success=False, failure_code=5 if stage == 'RAG_ANSWER' else 1)
         self.ollama.assert_not_called()
 
     def test_mismatched_model_is_rejected_before_inference(self):
@@ -125,7 +125,7 @@ class RagWorkerTests(unittest.TestCase):
         result = self.invoke('RAG_ANSWER', self.question)
         self.assertEqual(result, {
             'schema_version': 1, 'model_name': 'qwen3:8b', 'model_digest': QWEN_DIGEST,
-            'prompt_version': 'rag-v11', **self.draft, 'segment_ids': ['C1:S1', 'C1:S2'],
+            'prompt_version': 'rag-v13', **self.draft, 'segment_ids': ['C1:S1', 'C1:S2'],
         })
         call = self.client.chat.call_args_list[0].kwargs
         self.assertFalse(call['think'])
@@ -139,7 +139,7 @@ class RagWorkerTests(unittest.TestCase):
         self.client.chat.side_effect = [response(self.draft), response({
             'additional_segment_ids': ['C2:S1'], 'correction': None,
         })]
-        self.invoke('RAG_ANSWER', self.question, success=False)
+        self.invoke('RAG_ANSWER', self.question, success=False, failure_code=6)
         self.assertEqual(self.client.chat.call_count, 2)
 
     def test_invalid_optional_correction_keeps_grounded_draft(self):
@@ -198,7 +198,14 @@ class RagWorkerTests(unittest.TestCase):
         for bad in (response(self.draft, done_reason='length'), response(self.draft, tool_calls=[{}])):
             with self.subTest(reason=bad.done_reason, tools=bad.message.tool_calls):
                 self.client.chat.return_value = bad
-                self.invoke('RAG_ANSWER', self.question, success=False)
+                self.invoke('RAG_ANSWER', self.question, success=False, failure_code=5)
+
+    def test_truncated_review_is_retried_once(self):
+        review = {'additional_segment_ids': [], 'correction': None}
+        self.client.chat.side_effect = [response(self.draft), response(review, done_reason='length'), response(review)]
+        result = self.invoke('RAG_ANSWER', self.question)
+        self.assertEqual(result['answer'], self.draft['answer'])
+        self.assertEqual(self.client.chat.call_count, 3)
 
     def test_context_excess_is_rejected_before_chat(self):
         question = dict(self.question, evidence=[

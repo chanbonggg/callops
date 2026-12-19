@@ -91,7 +91,7 @@ def read_evidence(service, conn, now, request, refs, pins=None):
         artifact = artifacts[key]
         segment = transcripts[key][number - 1]
         sources.append((artifact, segment, {
-            'id': evidence_id(ref), 'call_id': str(artifact['recording_id']),
+            'counterparty': artifact['counterparty'] or None, 'id': evidence_id(ref), 'call_id': str(artifact['recording_id']),
             'call_started_at': (artifact['call_started_at'].isoformat()
                                 if artifact['call_started_at'] and artifact['call_time_trusted'] else None),
             'start': segment['start'], 'end': segment['end'], 'speaker': segment.get('speaker'),
@@ -323,7 +323,7 @@ class Rag:
         if (set(output) != {'schema_version', 'model_name', 'model_digest', 'prompt_version',
                             'answer', 'reason', 'segment_ids'}
                 or output['model_name'] != ANSWER_MODEL or output['model_digest'] != ANSWER_DIGEST
-                or output['prompt_version'] not in ('rag-v10', 'rag-v11')
+                or output['prompt_version'] not in ('rag-v10', 'rag-v11', 'rag-v12', 'rag-v13')
                 or (answer is None) == (reason is None)
                 or not isinstance(answer if answer is not None else reason, str)
                 or not (answer if answer is not None else reason).strip()

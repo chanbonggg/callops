@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from app.worker_io import (
     Copies, MAX_AUDIO, MAX_RAG_INPUT, MAX_RESULT, RAG_CONTEXT_TOO_LONG, RAG_CONTRACT_VERSION, RAG_STAGES,
-    WorkerError, copy_key, open_private, result_bytes, verify_job,
+    RAG_FAILURES, WorkerError, copy_key, open_private, result_bytes, verify_job,
 )
 
 
@@ -26,7 +26,7 @@ INVALID_ATTEMPT = {'INVALID_LEASE', 'APPROVAL_REVOKED', 'INPUT_EXPIRED', 'DEADLI
 INPUT_FAILURES = {'INPUT_MISSING', 'INPUT_CORRUPT'}
 PHASE_TIMEOUTS = {'PREPARATION_TIMEOUT', 'STAGE_TIMEOUT', 'UPLOAD_TIMEOUT'}
 REPORTABLE_FAILURES = PHASE_TIMEOUTS | INPUT_FAILURES | {
-    'PREPARATION_ERROR', 'MODEL_ERROR', 'UPLOAD_ERROR', RAG_CONTEXT_TOO_LONG,
+    'PREPARATION_ERROR', 'MODEL_ERROR', 'UPLOAD_ERROR', RAG_CONTEXT_TOO_LONG, *RAG_FAILURES.values(),
 }
 # The loop can poll again after these errors. The server decides whether a job is retried.
 RETRYABLE_ERRORS = REPORTABLE_FAILURES | INVALID_ATTEMPT | {

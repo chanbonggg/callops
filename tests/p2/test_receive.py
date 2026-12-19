@@ -16,6 +16,7 @@ class GalaxyFilenameTests(TestCase):
             ('통화 녹음 가상 거래처 261205_123456', '가상 거래처'),
             ('통화 01000000000_261209_225637', '01000000000'),
             ('통화 가상_거래처 A_261210_234500', '가상_거래처 A'),
+            ('통화 가상_거래처 A_20261210_234500', '가상_거래처 A'),
             ('통화 01000000000_261210_234500', '01000000000'),
             ('통화 261209_225637', None),
             ('통화 녹음 261205_123456', None),
@@ -31,7 +32,8 @@ class GalaxyFilenameTests(TestCase):
                 self.assertEqual(party, expected)
                 if stem.endswith('261210_234500'):
                     self.assertEqual(started, datetime(2026, 12, 10, 23, 45))
-        for stamp in ('261132_123456', '260229_123456', '261210_246000', '261210_234560'):
+        for stamp in ('261132_123456', '260229_123456', '20260229_123456',
+                      '2026121_234500', '261210_246000', '261210_234560'):
             with self.subTest(stamp=stamp):
                 self.assertEqual(galaxy_metadata(f'통화 가상 거래처_{stamp}'), (None, None))
 
@@ -92,7 +94,7 @@ class DirectReceiveTests(ProductCase):
         self.assertFalse(completed.exists())
 
     def test_galaxy_party_appears_before_classification_and_survives_receive_retry(self):
-        filename = '통화 가상 거래처_261210_234500.wav'
+        filename = '통화 가상 거래처_20261210_234500.wav'
         completed = self.drop / filename
         data = self.wav()
         completed.write_bytes(data)

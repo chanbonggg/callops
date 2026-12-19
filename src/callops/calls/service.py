@@ -452,6 +452,7 @@ class Service:
             SET request=NULL,evidence='[]',source_pins='{}',result=NULL,error_code=CASE
                 WHEN q.source_artifacts && %s::uuid[] THEN 'RAG_SOURCE_UNAVAILABLE'
                 WHEN q.result IS NOT NULL THEN 'RAG_RESULT_EXPIRED'
+                WHEN q.error_code IS NOT NULL THEN q.error_code
                 WHEN EXISTS (SELECT 1 FROM callops.jobs j WHERE j.rag_question_id=q.id AND j.rag_tries>0)
                     THEN 'RAG_DEADLINE_RUNNING'
                 ELSE 'RAG_DEADLINE_WAITING' END

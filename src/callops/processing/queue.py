@@ -364,7 +364,11 @@ class Queue:
                 code = body.get('code')
                 timeout = {'PREPARING': 'PREPARATION_TIMEOUT', 'RUNNING': 'STAGE_TIMEOUT',
                            'UPLOADING': 'UPLOAD_TIMEOUT'}[job['status']]
-                if job['stage'] in RAG_STAGES and code in ('INPUT_MISSING', 'INPUT_CORRUPT', 'RAG_CONTEXT_TOO_LONG'):
+                if job['stage'] == 'RAG_ANSWER' and job['status'] == 'RUNNING' and code in (
+                        'INVALID_JSON', 'INVALID_RESPONSE_SCHEMA', 'INVALID_CITATION',
+                        'MODEL_TIMEOUT', 'MODEL_RUNTIME_ERROR'):
+                    self.retry(conn, job, code, terminal=code not in ('MODEL_TIMEOUT', 'MODEL_RUNTIME_ERROR'))
+                elif job['stage'] in RAG_STAGES and code in ('INPUT_MISSING', 'INPUT_CORRUPT', 'RAG_CONTEXT_TOO_LONG'):
                     self.retry(conn, job, code, terminal=True)
                 elif code in ('INPUT_MISSING', 'INPUT_CORRUPT') and job['stage'] == 'ANALYSIS':
                     conn.execute("UPDATE callops.jobs SET status='FAILED_MANUAL',error_code=%s WHERE id=%s", (code, job['id']))

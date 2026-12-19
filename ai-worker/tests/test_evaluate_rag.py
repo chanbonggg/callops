@@ -50,7 +50,7 @@ class RagEvaluationTests(unittest.TestCase):
         client.chat.return_value = model_response({
             "answer": "4월 3일입니다.", "reason": None, "segment_ids": ["C2-S1"],
         })
-        with self.assertRaisesRegex(ValueError, "Invalid answer evidence"):
+        with self.assertRaisesRegex(ValueError, "INVALID_CITATION"):
             evaluate_rag.answer_question(client, self.question, self.windows[:1], self.prompts)
         self.assertEqual(client.chat.call_count, 2)
 
@@ -63,7 +63,8 @@ class RagEvaluationTests(unittest.TestCase):
         ]
         answer = evaluate_rag.answer_question(client, self.question, self.windows[:1], self.prompts)
         retry_schema = client.chat.call_args_list[1].kwargs["format"]
-        self.assertEqual(retry_schema["properties"]["segment_ids"]["items"]["enum"], ["C1-S1"])
+        for branch in retry_schema["anyOf"]:
+            self.assertEqual(branch["properties"]["segment_ids"]["items"]["enum"], ["C1-S1"])
         self.assertEqual(answer.segment_ids, ["C1-S1"])
         self.assertEqual(client.chat.call_count, 3)
 

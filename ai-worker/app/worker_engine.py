@@ -13,7 +13,7 @@ import sys
 import time
 
 from app.worker_io import (
-    MAX_RAG_INPUT, RAG_CONTEXT_TOO_LONG, RAG_STAGES, WorkerError, json_bytes, publish, result_limit, sync_directory,
+    MAX_RAG_INPUT, RAG_CONTEXT_TOO_LONG, RAG_FAILURES, RAG_STAGES, WorkerError, json_bytes, publish, result_limit, sync_directory,
 )
 
 
@@ -102,6 +102,8 @@ class StageProcess:
             sync_directory(self.guard.parent)
         if stage == 'RAG_ANSWER' and process.returncode == RAG_CONTEXT_EXIT:
             raise WorkerError(RAG_CONTEXT_TOO_LONG)
+        if stage == 'RAG_ANSWER' and process.returncode in RAG_FAILURES:
+            raise WorkerError(RAG_FAILURES[process.returncode])
         if process.returncode != 0:
             raise WorkerError('MODEL_ERROR')
         try:
@@ -265,12 +267,21 @@ def main(argv=None):
         elif args.stage == 'ANALYSIS':
             data = run_analysis(source, args.call_started_at, args.ollama_models)
         else:
-            from app.rag import ContextTooLong
+            import httpx
+            from app.rag import ContextTooLong, ResponseFailure, ValidationError, response_code
 
             try:
                 data = run_rag(args.stage, source, args.ollama_models)
             except ContextTooLong:
                 return RAG_CONTEXT_EXIT
+            except (ResponseFailure, ValidationError) as error:
+                if args.stage != 'RAG_ANSWER':
+                    raise
+                return next(key for key, value in RAG_FAILURES.items() if value == response_code(error))
+            except (TimeoutError, httpx.TimeoutException):
+                return 7 if args.stage == 'RAG_ANSWER' else 1
+            except Exception:
+                return 8 if args.stage == 'RAG_ANSWER' else 1
         publish(args.directory / 'result.json', json_bytes(data))
     except (Exception, KeyboardInterrupt):
         return 1

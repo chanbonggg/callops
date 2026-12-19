@@ -221,7 +221,9 @@ class RagTests(RealResultCase):
         answer, payload = self.claim_rag('RAG_ANSWER')
         ids = {f'{first[1]}:1', f'{second[1]}:1'}
         self.assertEqual({item['id'] for item in payload['evidence']}, ids)
-        self.complete(answer, self.answer(*sorted(ids)) | {'prompt_version': 'rag-v11'})
+        self.assertEqual({item['id']: item['counterparty'] for item in payload['evidence']},
+                         {f'{first[1]}:1': '가상정밀', f'{second[1]}:1': '가상공구'})
+        self.complete(answer, self.answer(*sorted(ids)) | {'prompt_version': 'rag-v13'})
 
     def test_expired_index_batch_cannot_publish(self):
         _, artifact = self.transcript('가상 거래처 A', '2029-12-31T22:00', '만료 시험 발화')
@@ -277,6 +279,24 @@ class RagTests(RealResultCase):
         for _ in range(2):
             self.assertIsNone(self.api('claim', json={'rag_contract_version': 1}).json())
         self.assertIn('검색 범위에 준비하지 못한 전사가 있어요', self.http('GET', url).text)
+
+    def test_schema_failure_survives_expiry_without_a_second_job(self):
+        self.transcript('가상 거래처 A', '2029-12-31T22:00', '방문 준비')
+        index, _ = self.claim_rag('RAG_EMBED')
+        self.complete(index, self.embedding(unit(0)))
+        url = self.submit()
+        query, _ = self.claim_rag('RAG_EMBED')
+        self.complete(query, self.embedding(unit(0)))
+        answer, _ = self.claim_rag('RAG_ANSWER')
+        self.assertEqual(self.api('start', answer, json={'request_id': str(uuid4())}).status_code, 200)
+        self.assertEqual(self.api('failed', answer, json={'code': 'INVALID_RESPONSE_SCHEMA'}).status_code, 200)
+        self.clean()
+        self.advance(minutes=16)
+        self.service.maintain()
+        with self.service.transaction() as conn:
+            row = conn.execute('SELECT error_code FROM callops.rag_questions WHERE id=%s',
+                               (url.split('/')[-1],)).fetchone()
+            self.assertEqual(row['error_code'], 'INVALID_RESPONSE_SCHEMA')
 
     def test_question_continues_before_background_and_context_error_is_terminal(self):
         self.transcript('가상 거래처 A', '2029-12-31T22:00', '방문 준비')

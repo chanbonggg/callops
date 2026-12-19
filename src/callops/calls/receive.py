@@ -12,7 +12,7 @@ from .service import counterparty_name, parse_call_time
 
 AUDIO_EXTENSIONS = {'.wav', '.m4a', '.mp3', '.amr'}
 RECEIVED_NAME = re.compile(r'sftp-[0-9a-f]{32}\.(?:wav|m4a|mp3|amr)\Z')
-GALAXY_STEM = re.compile(r'(.+)[_ ]([0-9]{6}_[0-9]{6})\Z')
+GALAXY_STEM = re.compile(r'(.+)[_ ]([0-9]{6}(?:[0-9]{2})?_[0-9]{6})\Z')
 PHONE_NUMBER = re.compile(r'\+?[0-9]{9,15}|0[0-9]{1,2}[- ][0-9]{3,4}[- ][0-9]{4}')
 COUNTERPARTY_SUFFIX = '.counterparty'
 REJECTED_TRANSFER = {'INVALID_AUDIO', 'UNSUPPORTED_AUDIO_FORMAT', 'TRANSFER_INCOMPLETE'}
@@ -26,9 +26,10 @@ def galaxy_metadata(stem):
         return None, None
     value, stamp = match.groups()
     value = value.strip()
+    stamp_format = '%Y%m%d_%H%M%S' if len(stamp) == 15 else '%y%m%d_%H%M%S'
     try:
-        local = datetime.strptime(stamp, '%y%m%d_%H%M%S')
-        if local.strftime('%y%m%d_%H%M%S') != stamp:
+        local = datetime.strptime(stamp, stamp_format)
+        if local.strftime(stamp_format) != stamp:
             return None, None
     except ValueError:
         return None, None
